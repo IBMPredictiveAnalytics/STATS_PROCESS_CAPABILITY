@@ -1755,7 +1755,7 @@ processcapability <- function(
             as.character(sigma)))
         sigma_mult <- 6.0
     }
-    sigma_half   <- sigma_mult / 2.0      # = 3 for 6-sigma
+    sigma_half   <- 3.0                    # standard divisor: always 3 for CPL/CPU/PPL/PPU
     conf         <- suppressWarnings(as.numeric(confidence))
     if (is.null(conf) || !is.finite(conf) || conf <= 0 || conf >= 1) {
         warns$warn(gtxtf(
@@ -2215,11 +2215,11 @@ processcapability <- function(
 
             # ── Capability indices ────────────────────────────────────────
             # VALIDATED FORMULAS (standard SPC-equivalent):
-            #   Cp  = (USL-LSL) / (sigma_mult * s_within)   [6s for 6-sigma]
+            #   Cp  = (USL-LSL) / (6.0 * s_within)   [6s for 6-sigma]
             #   Cpl = (x̄ - LSL) / (sigma_half * s_within)   [3s for 6-sigma]
             #   Cpu = (USL - x̄) / (sigma_half * s_within)   [3s for 6-sigma]
             #   Cpk = min(Cpl, Cpu)
-            #   Pp  = (USL-LSL) / (sigma_mult * s_total)     [overall variation]
+            #   Pp  = (USL-LSL) / (6.0 * s_total)     [overall variation]
             #   Ppk = min(Ppl, Ppu) with s_total
             #   Cpm = (USL-LSL) / (6.0 * sqrt(s²+(x̄-T)²))  [Taguchi / ISO 22514: always 6σ regardless of sigma_mult]
 
@@ -2248,11 +2248,11 @@ processcapability <- function(
 
             if (has_specs) {
                 if (!is.null(lsl) && !is.null(usl)) {
-                    cp      <- (usl - lsl) / (sigma_mult * s_within)
+                    cp      <- (usl - lsl) / (6.0 * s_within)
                     cpl     <- (xbar - lsl) / (sigma_half * s_within)
                     cpu     <- (usl - xbar) / (sigma_half * s_within)
                     cpk     <- min(cpl, cpu)
-                    pp      <- (usl - lsl) / (sigma_mult * s_total)
+                    pp      <- (usl - lsl) / (6.0 * s_total)
                     ppl     <- (xbar - lsl) / (sigma_half * s_total)
                     ppu     <- (usl - xbar) / (sigma_half * s_total)
                     ppk     <- min(ppl, ppu)
@@ -2358,7 +2358,7 @@ processcapability <- function(
                     }, error = function(e) NA_real_)
 
                     if (!is.null(lsl_bc) && !is.null(usl_bc) && is.finite(lsl_bc) && is.finite(usl_bc)) {
-                        cp_bc  <- (usl_bc - lsl_bc) / (sigma_mult * s_bc)
+                        cp_bc  <- (usl_bc - lsl_bc) / (6.0 * s_bc)
                         cpk_bc <- min((xbar_bc - lsl_bc) / (sigma_half * s_bc),
                                       (usl_bc - xbar_bc) / (sigma_half * s_bc))
                         # Pp/Ppk-equivalent — identical formula on the
@@ -2751,11 +2751,11 @@ processcapability <- function(
                     p_pp <- p_ppk <- p_ppl <- p_ppu <- NA_real_
                     if (has_specs && p_s > 0) {
                         if (!is.null(lsl) && !is.null(usl)) {
-                            p_cp  <- (usl - lsl) / (sigma_mult * p_s_within)
+                            p_cp  <- (usl - lsl) / (6.0 * p_s_within)
                             p_cpl <- (p_xbar - lsl) / (sigma_half * p_s_within)
                             p_cpu <- (usl - p_xbar) / (sigma_half * p_s_within)
                             p_cpk <- min(p_cpl, p_cpu)
-                            p_pp  <- (usl - lsl) / (sigma_mult * p_s)
+                            p_pp  <- (usl - lsl) / (6.0 * p_s)
                             p_ppl <- (p_xbar - lsl) / (sigma_half * p_s)
                             p_ppu <- (usl - p_xbar) / (sigma_half * p_s)
                             p_ppk <- min(p_ppl, p_ppu)
