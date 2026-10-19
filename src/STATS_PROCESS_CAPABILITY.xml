@@ -16,6 +16,10 @@
     <Subcommand Name="">
         <Parameter Name="VARIABLE"    ParameterType="VariableNameList" Occurrence="Optional"/>
         <Parameter Name="GROUPVAR"    ParameterType="VariableName" Occurrence="Optional"/>
+        <Parameter Name="DATAORG"     ParameterType="Keyword"      Occurrence="Optional">
+            <EnumValue>UNITS</EnumValue>
+            <EnumValue>SUBGROUPS</EnumValue>
+        </Parameter>
     </Subcommand>
 
     <Subcommand Name="CRITERIA">
@@ -29,6 +33,10 @@
             <EnumValue>RBAR</EnumValue>
             <EnumValue>SBAR</EnumValue>
             <EnumValue>MRBAR</EnumValue>
+        </Parameter>
+        <Parameter Name="UNBIAS"      ParameterType="Keyword"      Occurrence="Optional">
+            <EnumValue>YES</EnumValue>
+            <EnumValue>NO</EnumValue>
         </Parameter>
     </Subcommand>
 
@@ -184,6 +192,28 @@
             <EnumValue>YES</EnumValue>
             <EnumValue>NO</EnumValue>
         </Parameter>
+            <Parameter Name="DISTRIBUTION" ParameterType="Keyword" Occurrence="Optional">
+            <EnumValue>AUTO</EnumValue>
+            <EnumValue>NORMAL</EnumValue>
+            <EnumValue>LOGNORMAL</EnumValue>
+            <EnumValue>LOGNORMAL3P</EnumValue>
+            <EnumValue>WEIBULL</EnumValue>
+            <EnumValue>WEIBULL3P</EnumValue>
+            <EnumValue>GAMMA</EnumValue>
+            <EnumValue>GAMMA3P</EnumValue>
+            <EnumValue>EXPONENTIAL</EnumValue>
+            <EnumValue>LOGISTIC</EnumValue>
+            <EnumValue>LOGLOGISTIC</EnumValue>
+            <EnumValue>SEV</EnumValue>
+            <EnumValue>LEV</EnumValue>
+            <EnumValue>INVGAUSS</EnumValue>
+            <EnumValue>JOHNSONSU</EnumValue>
+            <EnumValue>JOHNSONSB</EnumValue>
+            <EnumValue>BETA</EnumValue>
+            <EnumValue>BOXCOX</EnumValue>
+            <EnumValue>EMPIRICAL</EnumValue>
+        </Parameter>
+        <Parameter Name="LAMBDA" ParameterType="Number" Occurrence="Optional"/>
     </Subcommand>
 
 </Command>

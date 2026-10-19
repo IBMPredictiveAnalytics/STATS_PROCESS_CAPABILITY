@@ -48,6 +48,8 @@
 
   <p>Optionally, move a categorical grouping variable into the <span class="screen">Subgroup (Grouping) Variable</span> field. The grouping variable defines rational subgroups (e.g., machine shift, production batch, time period) used to estimate within-subgroup (short-term) process sigma. Within-subgroup sigma is used to compute potential capability indices (Cp, Cpk) that reflect the process's inherent variation, separate from between-subgroup drift. If no grouping variable is specified, within-subgroup sigma is estimated from individual consecutive moving ranges (MR-bar method).</p>
 
+  <p><span class="screen">Each case is a subgroup (process variables are its measurements)</span> (syntax <span class="code">DATAORG=SUBGROUPS</span>). Use this when each row holds one subgroup, for example a sample of five parts recorded in variables C1 to C5. The selected variables are then analysed together as one process: every case is one subgroup and its non-missing values are the subgroup's measurements. The grouping variable is optional and only labels the subgroups (for example a Sample number). Without it, subgroups are labelled by case number. A <span class="screen">Subgroup Data Structure</span> table lists the measurement variables, the number and size of the subgroups, and the mean of each variable, which helps spot a difference between measurement positions. The results are identical to restructuring the data to one measurement per case (VARSTOCASES) and using the subgroup label as the grouping variable. The default (<span class="code">DATAORG=UNITS</span>) treats each case as one measurement and analyses each variable separately.</p>
+
   <h2>Specification Limits and Target</h2>
 
   <p>Enter the engineering or quality specification limits that define conforming process output. At least one of LSL or USL must be provided to compute capability indices. If only one limit is provided, one-sided capability indices are computed where applicable.</p>
@@ -64,13 +66,13 @@
 
   <p>Other common choices include <span class="screen">3</span> (±1.5&sigma;, used in some one-sided or tighter-tolerance settings) and <span class="screen">4</span> (±2&sigma;). A <span class="screen">Custom</span> value may be entered for non-standard applications. The sigma multiplier divides the specification width when computing Cp and related indices: Cp = (USL &minus; LSL) / (sigma_multiplier &times; &sigma;).</p>
 
-  <p>Note that Cpm is always computed using a fixed divisor of 6&sigma; per ISO 22514, regardless of the sigma multiplier selected here.</p>
+  <p>Cpm uses the same sigma multiplier K as the other indices: Cpm = min(T &minus; LSL, USL &minus; T) / ((K/2) &times; &tau;).</p>
 
   <h2>Within-Sigma Estimation Method</h2>
 
   <p>Short-term (within-subgroup) sigma is estimated from the data using one of four methods. This sigma estimate is used to compute potential capability indices (Cp, Cpk) which reflect the process's inherent (best-case) variation.</p>
 
-  <p><span class="runinhead">Pooled Standard Deviation (POOLED).</span> Computes the pooled within-subgroup standard deviation across all subgroups defined by the grouping variable. This is the most statistically efficient estimator when subgroup sizes are approximately equal and is the AIAG default for variable subgroup sizes. Requires a grouping variable.</p>
+  \1 By default the pooled standard deviation is divided by the unbiasing constant c<sub>4</sub>(d+1), d = &Sigma;(n<sub>i</sub>&minus;1), and the overall standard deviation used for Pp/Ppk by c<sub>4</sub>(n), as in Minitab; specify <span class="screen">UNBIAS=NO</span> to use the unadjusted values.</p>
 
   <p><span class="runinhead">R-bar / d2 (RBAR).</span> Estimates within-subgroup sigma from the average subgroup range divided by the control chart unbiasing constant d<span class="subscript">2</span>. Appropriate for small, fixed subgroup sizes (typically n = 2 to 8). Requires a grouping variable.</p>
 
@@ -96,21 +98,21 @@
 
   <p><span class="runinhead">DPMO.</span> Reports Defects Per Million Opportunities, numerically identical to total expected PPM when each measurement opportunity produces at most one defect opportunity.</p>
 
-  <p><span class="runinhead">Yield.</span> Reports the expected process yield as a percentage: Yield = (1 &minus; total expected PPM / 1,000,000) &times; 100. Both within-based and overall-based yields are reported.</p>
+  <p><span class="runinhead">Yield.</span> Reports the expected process yield as a percentage: Yield = (1 &minus; total expected PPM / 1,000,000) &times; 100. The Performance Metrics table reports the overall-based yield and, for normal data, the within-based yield; the overview charts and HTML report show the overall-based yield.</p>
 
   <p><span class="runinhead">Skewness and Kurtosis.</span> Reports the sample skewness and excess kurtosis of the process data, with their standard errors. Skewness near zero and kurtosis near zero are consistent with normality. Large absolute values indicate distributional shape departures that may invalidate standard capability indices.</p>
 
   <p><span class="runinhead">Percentiles.</span> Reports the 0.135th, 50th (median), and 99.865th percentiles of the data. These percentiles correspond to &minus;3&sigma; and +3&sigma; under normality and allow a distribution-free assessment of the proportion of data within the specification range.</p>
 
-  <p><span class="runinhead">I-MR Control Limits.</span> Computes and reports the control limits (UCL, CL, LCL) for an Individuals (X) and Moving Range (MR) control chart, based on the within-subgroup sigma estimate. Useful for monitoring process stability.</p>
+  <p><span class="runinhead">I-MR Control Limits.</span> Computes and reports the control limits (UCL, CL, LCL) for an Individuals (X) and Moving Range (MR) control chart: X&#772; &plusmn; 2.66 &times; MR&#772; and 3.267 &times; MR&#772; (moving ranges of consecutive values, whatever the sigma method). With subgroups (GROUPVAR and a POOLED, RBAR or SBAR sigma method), Xbar-R or Xbar-S limits based on the within-subgroup sigma are also reported. Useful for monitoring process stability.</p>
 
-  <p><span class="runinhead">Outliers.</span> Identifies observations that fall more than 3 within-subgroup standard deviations from the process mean. Outlier counts and the flagged observation indices are reported.</p>
+  <p><span class="runinhead">Outliers.</span> Reports the Grubbs test for the single most extreme observation and the generalized ESD (Rosner) test for up to 10 outliers (&alpha; = 0.05), listing each flagged observation. Both tests assume normal data; when the bulk of the data is significantly skewed (medcouple test), the tests are run on the Box-Cox scale so the natural tail of a skewed process is not reported as outliers.</p>
 
   <p><span class="runinhead">CI for Mean.</span> Reports a two-sided confidence interval for the process mean at the selected confidence level.</p>
 
-  <p><span class="runinhead">CI for Std Dev.</span> Reports a chi-squared-based confidence interval for the process standard deviation (both within and overall) at the selected confidence level.</p>
+  <p><span class="runinhead">CI for Std Dev.</span> Reports confidence intervals for the overall standard deviation (chi-squared) and for the within-subgroup standard deviation (exact for the selected sigma method, from the simulated distribution of &sigma;&#770;/&sigma;).</p>
 
-  <p><span class="runinhead">CI for Cpk.</span> Reports a normal-theory approximate confidence interval for the Cpk index at the selected confidence level, using the standard asymptotic variance formula.</p>
+  <p><span class="runinhead">CI for Cpk.</span> Reports confidence intervals for Cp (exact), Pp (exact chi-squared), and Cpk and Ppk (generalized pivotal quantities, Hannig, Iyer &amp; Wang 2006; no closed-form exact interval exists for Cpk). The simulation uses a fixed seed, so results are reproducible.</p>
 
   <h2>Options Tab</h2>
 
@@ -228,15 +230,35 @@
 
   <p><i>Example</i>: With &mu; = 50.15 mm and &sigma;<span class="subscript">T</span> = 0.18 mm: Ppu = (50.5 &minus; 50.15) / 0.54 = 0.65, Ppl = (50.15 &minus; 49.5) / 0.54 = 1.20, Ppk = 0.65. The actual long-term performance is poor; corrective action on both centring and between-batch variation is needed.</p>
 
+
+  <h2>Choosing the distribution (version 1.2.0)</h2>
+  <p>To find out which distribution describes the data, use the separate procedure <b>Analyze &gt; Quality Control &gt; Distribution Identification</b> (STATS DISTRIBUTION IDENTIFICATION). It fits up to 16 distributions, checks the data for problems (mixtures, instability, coarse resolution, outliers), compares capability across distributions and recommends one, with ready-to-run syntax for this procedure. Then choose the distribution under <b>Distribution...</b> in this dialog (syntax: <span class="screen">/DATADIST DISTRIBUTION=</span><i>keyword</i>).</p>
+  <p><b>Built-in safeguards.</b> This procedure checks its own assumptions:</p>
+  <p>&bull; <b>Data not normal, normal analysis:</b> when the Anderson-Darling test rejects normality, a <i>Distribution Check</i> table explains that normal-theory indices and PPM may be misleading, lists distributions that do fit (quick screen of 2-parameter fits) with their DISTRIBUTION keywords, and gives the Distribution Identification syntax. A warning points to the table.<br>
+  &bull; <b>Chosen distribution fits poorly:</b> the same table shows better-fitting alternatives.<br>
+  &bull; <b>Unstable process:</b> a warning when the data drift or shift in time order (runs test or first-half vs second-half test, p &lt; 0.01), because capability indices assume a stable process.</p>
+  <p><b>Distribution Advisor:</b> <span class="screen">/DATADIST DATADIST=YES</span> (with DISTALPHA, DIST3P and DISTTRANSFORM) still works in syntax and gives the same output as before, with a note; the dialog no longer shows these options. Use Distribution Identification instead; DATADIST will be retired in a future release.</p>
+
+  <h2>Choosing the distribution manually (two-step non-normal capability)</h2>
+  <p>For non-normal data the data do not have to be made normal: capability can be computed directly from a fitted distribution. A recommended two-step workflow:</p>
+  <p><b>Step 1.</b> Run Distribution Identification (or, in syntax, this procedure with <span class="screen">/DATADIST DATADIST=YES</span>). The Distribution Rankings table lists the candidate distributions with their Anderson-Darling p-values and AIC.</p>
+  <p><b>Step 2.</b> Choose a distribution with an adequate fit (AD p-value above the alpha level) that also makes engineering sense, and run again with <span class="screen">/DATADIST DISTRIBUTION=</span><i>name</i> (dialog: Capability distribution). The procedure then adds:</p>
+  <p>&bull; <b>Distribution Fit</b> table: parameters, Anderson-Darling statistic and p-value, AIC and a fit assessment. A poor fit (p below DISTALPHA) is reported as a warning.<br>
+  &bull; <b>Non-Normal Capability</b> table: Pp, PPL, PPU and Ppk by the ISO 22514-4 percentile method (X<sub>0.135%</sub>, median, X<sub>99.865%</sub> of the fitted distribution for SIGMA = 6), expected PPM from the fitted distribution, observed PPM and Z-Bench.<br>
+  &bull; A probability plot (chart NORMALPROB) and a histogram with the fitted curve, specification limits and process limits (chart CAPABILITY or HISTOGRAM), also in the HTML report.</p>
+  <p><b>The chosen distribution is used everywhere (version 1.1.0).</b> With a non-normal DISTRIBUTION, every capability result follows that distribution and names it in its title: the Process Capability Indices table, Performance Metrics (expected PPM), Z-Bench and Benchmark Sigma, the Report Card, the multi-variable comparison, and in the charts and HTML report the Summary Table, Capability Overview, Process Capability Analysis report and Capability Sixpack (fitted curve, probability plot, indices). The Indices table also shows the normal-theory values in a column marked &ldquo;reference only&rdquo;. Within (Cp/Cpk) capability is not defined for a fitted non-normal distribution and is shown as N/A, except for BOXCOX, which reports it on the transformed scale. Capability-index confidence intervals assume normal data and are therefore not shown for a non-normal distribution. Per-group (By Group / By Phase) tables remain normal-theory and say so.</p>
+  <p><b>BOXCOX</b> analyses the data on the Box-Cox scale (normal-theory Cp/Cpk and Pp/Ppk with the specification limits transformed the same way); give <span class="screen">LAMBDA=</span><i>value</i> (between &minus;5 and 5; 0 = log) to fix &lambda;, or leave it out to estimate it. <b>EMPIRICAL</b> assumes no distribution and uses sample percentiles and observed PPM; it needs a large sample (about 1000 or more), otherwise the 0.135%/99.865% percentiles lie at the data extremes and the indices are optimistic. DISTTRANSFORM applies only with DISTRIBUTION=AUTO (best-ranked distribution); with a chosen distribution it is ignored, because every result already uses that distribution. DISTRIBUTION=AUTO (the default) gives the standard analysis only.</p>
+  <p>If no distribution fits, the data usually do not come from one stable process (mixed shifts or machines, drift, truncated or sorted data). Investigate with GROUPVAR before relying on any index; EMPIRICAL then gives the observed performance.</p>
+
   <h2>Cpm &mdash; Taguchi Capability Index</h2>
 
   <p>Cpm (also called the Taguchi index) penalises deviation of the process mean from the target value T, not just from the nearest specification limit. It is defined as:</p>
 
-  <p>Cpm = (USL &minus; LSL) / (6 &times; &tau;)&nbsp;&nbsp;&nbsp;where&nbsp;&nbsp;&tau;<span class="superscript">2</span> = &sigma;<span class="subscript">T</span><span class="superscript">2</span> + (&mu; &minus; T)<span class="superscript">2</span></p>
+  <p>Cpm = min(T &minus; LSL, USL &minus; T) / ((K/2) &times; &tau;)&nbsp;&nbsp;&nbsp;where&nbsp;&nbsp;&tau;<span class="superscript">2</span> = &Sigma;(x<span class="subscript">i</span> &minus; T)<span class="superscript">2</span> / (n &minus; 1)</p>
 
-  <p>The denominator 6 is fixed per ISO 22514 regardless of the sigma multiplier setting. When &mu; = T, Cpm = Pp. As the mean moves away from the target, Cpm decreases faster than Pp, directly reflecting the economic loss from off-target production. Cpm requires a target value T and both specification limits.</p>
+  <p>K is the sigma multiplier (6 by default). When T is the midpoint of the specification, Cpm = (USL &minus; LSL) / (K&tau;); with a single specification limit the available side is used. Cpm is not computed when T lies outside the specification limits. As the mean moves away from the target, Cpm decreases faster than Pp, reflecting the loss from off-target production.</p>
 
-  <p><i>Example</i>: With LSL = 49.5, USL = 50.5, T = 50.0 (midpoint), &mu; = 50.15, &sigma;<span class="subscript">T</span> = 0.18 mm: &tau;<span class="superscript">2</span> = 0.18<span class="superscript">2</span> + (50.15 &minus; 50.0)<span class="superscript">2</span> = 0.0324 + 0.0225 = 0.0549, &tau; = 0.234. Cpm = 1.0 / (6 &times; 0.234) = 0.71. The off-target mean significantly degrades the Taguchi index relative to Pp = 0.93.</p>
+  <p><i>Example</i>: With LSL = 49.5, USL = 50.5, T = 50.0 (midpoint), K = 6 and &tau; = 0.234 mm: Cpm = 0.5 / (3 &times; 0.234) = 0.71.</p>
 
   <h1>Information on the Normality Tests</h1>
 
@@ -281,6 +303,8 @@
   <h2>Probability Integral Transform (PIT)</h2>
 
   <p>Once the best-fitting distribution F(x) is identified, the Probability Integral Transform maps each observed value x<span class="subscript">i</span> to u<span class="subscript">i</span> = F(x<span class="subscript">i</span>), which is uniformly distributed on [0,1] if the model is correct. Applying the normal quantile function to u<span class="subscript">i</span> gives z<span class="subscript">i</span> = &Phi;<span class="superscript">&minus;1</span>(u<span class="subscript">i</span>), which is standard normally distributed. Capability indices computed on these z-values are distribution-free and correctly account for the actual shape of the process distribution. The distribution-based Cpk reported in the Distribution Advisor section of the HTML report is derived from this PIT approach and will generally differ from the normal-theory Cpk in the main output tables; this is by design and not a discrepancy.</p>
+
+  <p>The Distribution Advisor also reports distribution-based capability by the ISO 22514-4 percentile method: Pp = (USL &minus; LSL) / (X<sub>99.865%</sub> &minus; X<sub>0.135%</sub>) and Ppk = min((USL &minus; X<sub>50%</sub>) / (X<sub>99.865%</sub> &minus; X<sub>50%</sub>), (X<sub>50%</sub> &minus; LSL) / (X<sub>50%</sub> &minus; X<sub>0.135%</sub>)), using the percentiles of the best-fitting distribution (for a sigma multiplier K, the &Phi;(&plusmn;K/2) percentiles).</p>
 
   <h2>Box-Cox Transformation</h2>
 
@@ -340,10 +364,10 @@
 
   <p>The full command syntax is:</p>
 
-  <p><span class="codeblock">STATS PROCESS CAPABILITY VARIABLE = varlist [GROUPVAR = varname]<br>
+  <p><span class="codeblock">STATS PROCESS CAPABILITY VARIABLE = varlist [GROUPVAR = varname] [DATAORG = {UNITS**|SUBGROUPS}]<br>
   &nbsp;/CRITERIA LSL = number USL = number [TARGET = number]<br>
   &nbsp;&nbsp;&nbsp;[SIGMA = {3|4|6|number}] [CONFIDENCE = number]<br>
-  &nbsp;&nbsp;&nbsp;[SIGMAMETHOD = {POOLED|RBAR|SBAR|MRBAR}]<br>
+  &nbsp;&nbsp;&nbsp;[SIGMAMETHOD = {POOLED|RBAR|SBAR|MRBAR}] [UNBIAS = {YES**|NO}]<br>
   &nbsp;/STATISTICS [NORMALITY = {YES|NO}] [PPM = {YES|NO}]<br>
   &nbsp;&nbsp;&nbsp;[CPM = {YES|NO}] [ZBENCH = {YES|NO}] [DPMO = {YES|NO}]<br>
   &nbsp;&nbsp;&nbsp;[YIELD = {YES|NO}] [SKEWNESS = {YES|NO}]<br>
@@ -359,6 +383,7 @@
   &nbsp;&nbsp;&nbsp;[SIXPACK = {YES|NO}]<br>
   &nbsp;/DATADIST [DATADIST = {YES|NO}] [DISTALPHA = number]<br>
   &nbsp;&nbsp;&nbsp;[DIST3P = {YES|NO}] [DISTTRANSFORM = {YES|NO}]<br>
+  &nbsp;&nbsp;&nbsp;[DISTRIBUTION = {AUTO**|NORMAL|LOGNORMAL|LOGNORMAL3P|WEIBULL|WEIBULL3P|GAMMA|GAMMA3P|EXPONENTIAL|LOGISTIC|LOGLOGISTIC|SEV|LEV|INVGAUSS|JOHNSONSU|JOHNSONSB|BETA|BOXCOX|EMPIRICAL}] [LAMBDA = number]<br>
   &nbsp;/REPORT [PREPAREDBY = "text"] [REVIEWEDBY = "text"]<br>
   &nbsp;&nbsp;&nbsp;[COMPANY = "text"] [LOGOPATH = "filepath"]<br>
   &nbsp;&nbsp;&nbsp;[EXPORTLOGS = {YES|NO}]<br>
@@ -373,6 +398,11 @@
   &nbsp;/OPTIONS REPORTCARD = YES BENCHMARK = YES<br>
   &nbsp;/CHARTS HISTOGRAM = YES NORMALPROB = YES SIXPACK = YES<br>
   &nbsp;/REPORT PREPAREDBY = "J. Smith" COMPANY = "Acme Corp".</span></p>
+
+  <p>Example &mdash; one subgroup per case (five measurements C1 to C5 per sample):</p>
+
+  <p><span class="codeblock">STATS PROCESS CAPABILITY VARIABLE = C1 C2 C3 C4 C5 GROUPVAR = Sample DATAORG = SUBGROUPS<br>
+  &nbsp;/CRITERIA LSL = 4.8 USL = 5.6 SIGMAMETHOD = RBAR.</span></p>
 
   <h1>Acknowledgements</h1>
 

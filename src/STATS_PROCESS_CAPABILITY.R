@@ -19,6 +19,31 @@
 #   Enhanced capability histogram (all indices displayed, standard SPC-style)
 #   Spec limits displayed on I-MR and all control charts
 # ══════════════════════════════════════════════════════════════════════════════
+# 19-oct-2026 1.2.2  pre-production audit (see STATS_PROCESS_CAPABILITY_1.2.2_CHANGES.md):
+#   DISTTRANSFORM limits no longer carry over to later variables; no transform through a
+#   bounded fit with a spec limit outside its range; Cpm skipped on the z scale; one-sided
+#   specs no longer show Cp/Pp intervals; subgroups of size 1 use MRbar/d2(2); By Phase /
+#   By Group Pp use s/c4(n) and are skipped for subgroup identifiers; Z-Bench/Benchmark
+#   shown with PPM=NO; overview/HTML yield and Z.Bench aligned with the tables; quick
+#   distribution screen without Johnson; Lognormal 2P sdlog by maximum likelihood.
+# 19-oct-2026 1.2.1  dialog only: the button column keeps its full width (buttons were
+#   cropped on Mac); shorter "Each case is a subgroup" label; .spe stored uncompressed
+#   with MANIFEST first. DATADIST note no longer mentions retirement.
+# 19-oct-2026 1.2.0  (see STATS_PROCESS_CAPABILITY_1.2.0_CHANGES.md)
+#   - Misuse guards: Distribution Check table when normal-theory results are used on
+#     non-normal data or a chosen distribution fits poorly; stability warning.
+#   - Distribution Advisor moved to the new STATS DISTRIBUTION IDENTIFICATION
+#     procedure; DATADIST still works in syntax (with a note), removed from dialog.
+# 19-oct-2026 1.1.0  (see STATS_PROCESS_CAPABILITY_1.1.0_CHANGES.md)
+#   - DISTRIBUTION=<non-normal> is now the basis of EVERY table and chart (indices,
+#     PPM, Z-bench, report card, summary, overview, capability report, Sixpack);
+#     titles name the distribution; normal values kept as a labelled reference.
+#   - HTML capability report: "Observed" PPM showed the expected normal PPM.
+#   - Histograms: bin edges on LSL/USL; values equal to a limit drawn inside.
+#   - MLE fits: log-parameter search (Weibull 2P stuck at its start value, Gamma 2P
+#     failed, Loglogistic mis-fitted on low-variability data); never worse.
+#   - Blank panels ("#444" colour), gallery panel titles, Sixpack curve, LSL label.
+# ══════════════════════════════════════════════════════════════════════════════
 
 
 
@@ -261,17 +286,23 @@ StartProcedure <- function(procname, omsid) {
 # Stateful warning collector — IBM reference pattern
 Warn <- function(procname, omsid) {
     lcl <- list2env(list(procname = procname, omsid = omsid,
-                         msglist = list(), msgnum = 0L))
+                         msglist = list(), sevlist = character(0), msgnum = 0L,
+                         stopped = FALSE))
 
     lcl$warn <- function(msg = NULL, dostop = FALSE, inproc = FALSE) {
         if (!is.null(msg)) {
             assign("msgnum", lcl$msgnum + 1L, envir = lcl)
             m <- lcl$msglist; m[[lcl$msgnum]] <- msg
             assign("msglist", m, envir = lcl)
+            assign("sevlist", c(lcl$sevlist, if (dostop) "FATAL" else "WARNING"), envir = lcl)
         }
         if (is.null(msg) || dostop) {
             lcl$display(inproc)
-            if (dostop) stop(gtxt("Procedure stopped due to error."), call. = FALSE)
+            if (dostop) {
+                assign("stopped", TRUE, envir = lcl)
+                # the real message (not a generic text) so the Viewer shows it
+                stop(if (!is.null(msg)) msg else gtxt("Procedure stopped due to error."), call. = FALSE)
+            }
         }
     }
 
@@ -286,27 +317,57 @@ Warn <- function(procname, omsid) {
         } else TRUE
 
         if (procok) {
-            tbl    <- spss.BasePivotTable("Warnings", "Warnings")
-            rowdim <- BasePivotTable.Append(tbl, Dimension.Place.row,
-                         gtxt("Message Number"), hideName = FALSE, hideLabels = FALSE)
-            for (i in seq_len(lcl$msgnum)) {
-                rc <- spss.CellText.String(as.character(i))
-                BasePivotTable.SetCategories(tbl, rowdim, rc)
-                BasePivotTable.SetCellValue(tbl, rc,
-                    spss.CellText.String(lcl$msglist[[i]]))
-            }
+            # spsspivottable.Display instead of the raw BasePivotTable API: a table
+            # built with only a row dimension can render with a title but no text.
+            msgs <- vapply(lcl$msglist, as.character, character(1))
+            tbl  <- data.frame(Severity = lcl$sevlist, Message = msgs,
+                               stringsAsFactors = FALSE, check.names = FALSE)
+            ok <- tryCatch({
+                spsspivottable.Display(tbl, title = gtxt("Warnings"),
+                    templateName = "STATSPROCAPWARN", outline = gtxt("Warnings"),
+                    rowlabels = as.character(seq_len(lcl$msgnum)))
+                TRUE }, error = function(e) FALSE)
+            if (!ok) for (i in seq_len(lcl$msgnum)) message(msgs[i])
             spsspkg.EndProcedure()
         } else {
             for (i in seq_len(lcl$msgnum)) message(lcl$msglist[[i]])
         }
+        # clear what was shown so a later display() does not repeat it
+        assign("msglist", list(), envir = lcl); assign("sevlist", character(0), envir = lcl)
+        assign("msgnum", 0L, envir = lcl)
     }
     return(lcl)
 }
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION 2 — AUDIT LOGGING
-# ══════════════════════════════════════════════════════════════════════════════
+
+# JS text as pure ASCII (\uXXXX escapes): nothing in transit (encoding
+# conversion, control-character stripping) can then corrupt the script.
+.pc_js_ascii <- function(js) {
+    cp <- utf8ToInt(js)
+    if (anyNA(cp)) return(NULL)
+    bad <- cp > 126L | (cp < 32L & !(cp %in% c(9L, 10L, 13L)))
+    if (!any(bad)) return(js)
+    ch <- intToUtf8(cp, multiple=TRUE)
+    b <- cp[bad]; hi <- b > 65535L
+    esc <- sprintf("\\u%04x", b)
+    if (any(hi)) { v <- b[hi] - 65536L
+        esc[hi] <- sprintf("\\u%04x\\u%04x", 55296L + v %/% 1024L, 56320L + v %% 1024L) }
+    ch[bad] <- esc
+    paste(ch, collapse="")
+}
+.pc_plotly_js <- function() {
+    cdn <- '<script src="https://cdn.plot.ly/plotly-2.35.0.min.js" charset="utf-8"></script>'
+    d <- tryCatch(system.file("htmlwidgets", "lib", "plotlyjs", package="plotly"), error=function(e) "")
+    f <- if (nzchar(d)) list.files(d, pattern="^plotly.*min\\.js$", full.names=TRUE) else character(0)
+    if (!length(f)) return(cdn)
+    # binary read: text-mode reading on Windows stops at the Ctrl-Z (0x1A) byte
+    # that plotly.min.js contains, truncating the library
+    js <- tryCatch({ r <- readBin(f[1], "raw", file.info(f[1])$size); r <- r[r != as.raw(0)]
+                     x <- rawToChar(r); Encoding(x) <- "UTF-8"; .pc_js_ascii(x) }, error=function(e) NULL)
+    if (is.null(js)) return(cdn)
+    paste0("<script>", gsub("</script", "<\\/script", js, fixed=TRUE), "</script>")
+}
 
 get_audit_user <- function() {
     tryCatch({
@@ -379,7 +440,7 @@ safe_idx <- function(label, v, fmt = "%.4f") {
 }
 
 # Pooled within-subgroup standard deviation (for Cp/Cpk within-capability)
-compute_within_sd <- function(data, groups) {
+compute_within_sd <- function(data, groups, unbias = FALSE) {
     lvls <- unique(groups[!is.na(groups)])
     var_sum <- 0; df_sum <- 0
     for (g in lvls) {
@@ -387,7 +448,13 @@ compute_within_sd <- function(data, groups) {
         ng <- length(gd)
         if (ng >= 2) { var_sum <- var_sum + (ng - 1) * var(gd); df_sum <- df_sum + (ng - 1) }
     }
-    if (df_sum > 0) sqrt(var_sum / df_sum) else sd(data)
+    if (df_sum <= 0) {   # all subgroups of size 1 = individual data: MRbar/d2(2) (1.2.2)
+        mr <- compute_mrbar_sd(data)
+        return(if (is.finite(mr) && mr > 0) mr else sd(data))
+    }
+    sp <- sqrt(var_sum / df_sum)
+    # Minitab default ("use unbiasing constants"): Sp / c4(d + 1), d = sum(n_i - 1)
+    if (isTRUE(unbias)) sp / c4_const(df_sum + 1) else sp
 }
 
 # ---- Control-chart bias-correction constants (AIAG SPC / Montgomery) -------
@@ -408,8 +475,12 @@ names(D2_TABLE) <- as.character(2:25)
 d2_const <- function(n) {
     n <- round(n)
     if (n < 2) return(NA_real_)
-    if (n > 25) return(unname(D2_TABLE["25"]))
-    unname(D2_TABLE[as.character(n)])
+    if (n <= 25) return(unname(D2_TABLE[as.character(n)]))
+    # n > 25: exact d2(n) = E[range of n std normals] (previously d2(25) was
+    # silently used, overstating Rbar/d2 sigma, e.g. by ~4% for n = 30)
+    tryCatch(integrate(function(w) 1 - (1 - pnorm(w))^n - pnorm(w)^n,
+                       -Inf, Inf, rel.tol = 1e-10)$value,
+             error = function(e) NA_real_)
 }
 
 # c4(n): exact closed-form bias-correction constant for the sample standard
@@ -418,7 +489,8 @@ d2_const <- function(n) {
 c4_const <- function(n) {
     n <- round(n)
     if (n < 2) return(NA_real_)
-    sqrt(2 / (n - 1)) * gamma(n / 2) / gamma((n - 1) / 2)
+    # lgamma: gamma(n/2) overflows to Inf for n > 343, which made Sbar/c4 NaN
+    sqrt(2 / (n - 1)) * exp(lgamma(n / 2) - lgamma((n - 1) / 2))
 }
 
 # ---- Alternative within-subgroup sigma estimators (standard SPC-style options) --
@@ -428,6 +500,496 @@ c4_const <- function(n) {
 # charts).  sigma_hat = Rbar / d2(n).  Subgroups of unequal size are handled
 # by computing a size-weighted d2 via the *average* subgroup size (the common
 # simplification used when subgroup sizes are nearly equal; AIAG SPC manual).
+# d3(n): standard deviation of the range of n standard normals (exact, numerical)
+.D3_CACHE <- new.env()
+d3_const <- function(n) {
+    n <- round(n); if (n < 2) return(NA_real_)
+    key <- as.character(n)
+    if (!is.null(.D3_CACHE[[key]])) return(.D3_CACHE[[key]])
+    v <- tryCatch({
+        inner <- function(y) vapply(y, function(yy) integrate(function(x)
+                     1 - pnorm(yy)^n - (1 - pnorm(x))^n + (pnorm(yy) - pnorm(x))^n,
+                     -Inf, yy, rel.tol = 1e-8)$value, numeric(1))
+        ER2 <- 2 * integrate(inner, -Inf, Inf, rel.tol = 1e-8)$value
+        d2 <- integrate(function(w) 1 - (1 - pnorm(w))^n - pnorm(w)^n, -Inf, Inf, rel.tol = 1e-10)$value
+        sqrt(max(ER2 - d2^2, 0))
+    }, error = function(e) NA_real_)
+    assign(key, v, envir = .D3_CACHE); v
+}
+
+# Distribution of sigma_hat / sigma for normal data with the SAME estimator and
+# subgroup structure (sigma_hat/sigma is pivotal for every estimator used here).
+# Returns nsim draws of Q = sigma_hat(Z), Z ~ N(0,1). Fixed internal seed for
+# reproducible output; the caller's random-number state is left untouched.
+sim_sigma_pivot <- function(n, groups, method, unbias, nsim = 5000L, seed = 20260929L) {
+    old_seed <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv()) else NULL
+    on.exit(if (is.null(old_seed)) { if (exists(".Random.seed", envir = globalenv())) rm(".Random.seed", envir = globalenv()) }
+            else assign(".Random.seed", old_seed, envir = globalenv()), add = TRUE)
+    set.seed(seed)
+    nsim <- as.integer(max(1000L, min(nsim, floor(2e7 / max(n, 1)))))
+    grp_ok <- !is.null(groups) && method %in% c("POOLED", "RBAR", "SBAR")
+    if (grp_ok) {
+        gchr <- as.character(groups); gl <- unique(gchr[!is.na(gchr)])
+        gi <- match(gchr, gl); ng <- tabulate(gi[!is.na(gi)], length(gl)); ok <- which(ng >= 2)
+        if (!length(ok)) grp_ok <- FALSE
+        keep <- which(!is.na(gi) & gi %in% ok)          # observations in subgroups of size >= 2
+        gk   <- factor(gi[keep], levels = ok)           # subgroup of each kept observation
+        nk   <- ng[ok]
+        # column positions per subgroup, grouped by subgroup size (for ranges)
+        pos_by_size <- lapply(split(seq_along(ok), nk), function(js)
+            do.call(cbind, lapply(js, function(j) keep[as.integer(gk) == j])))
+    }
+    out <- numeric(0); chunk <- max(1L, floor(2e6 / max(n, 1)))
+    while (length(out) < nsim) {
+        m <- min(chunk, nsim - length(out))
+        Z <- matrix(rnorm(m * n), m, n)
+        q <- if (grp_ok && method %in% c("POOLED", "SBAR")) {
+            tZ <- t(Z[, keep, drop = FALSE])
+            S1 <- rowsum(tZ, gk, reorder = TRUE); S2 <- rowsum(tZ^2, gk, reorder = TRUE)   # (#subgroups) x m
+            SS <- pmax(S2 - S1^2 / nk, 0)
+            if (method == "POOLED") {
+                d <- sum(nk - 1); sp <- sqrt(colSums(SS) / d)
+                if (isTRUE(unbias)) sp / c4_const(d + 1) else sp
+            } else colMeans(sqrt(SS / (nk - 1)) / vapply(nk, c4_const, numeric(1)))
+        } else if (grp_ok && method == "RBAR") {
+            tot <- numeric(m)
+            for (P in pos_by_size) {                      # P: k x (#subgroups of size k)
+                k  <- nrow(P); cols <- lapply(seq_len(k), function(r) Z[, P[r, ], drop = FALSE])
+                R  <- Reduce(pmax, cols) - Reduce(pmin, cols)       # m x (#subgroups of size k)
+                tot <- tot + rowSums(R) / d2_const(k)
+            }
+            tot / length(ok)
+        } else if (method == "MRBAR" && n >= 2) {
+            rowMeans(abs(Z[, -1, drop = FALSE] - Z[, -n, drop = FALSE])) / D2_TABLE[["2"]]
+        } else {
+            sd_ <- sqrt(rowSums((Z - rowMeans(Z))^2) / (n - 1))
+            if (isTRUE(unbias)) sd_ / c4_const(n) else sd_
+        }
+        out <- c(out, q)
+    }
+    out[seq_len(nsim)]
+}
+
+# Confidence intervals for sigma_within, Cp, Pp, Cpk, Ppk.
+#  * sigma_within, Cp: exact (pivot sigma_hat/sigma simulated for the estimator used)
+#  * Pp: exact chi-square
+#  * Cpk, Ppk: generalized pivotal quantities (Hannig, Iyer & Wang 2006; no
+#    closed-form exact interval exists for Cpk)
+capability_cis <- function(x, groups, method, unbias, s_within, lsl, usl, K, conf, nsim = 5000L) {
+    n <- length(x); xbar <- mean(x); s <- sd(x); a <- (1 - conf) / 2
+    res <- list()
+    if (n < 3 || !is.finite(s) || s <= 0) return(res)
+    Qw <- tryCatch(sim_sigma_pivot(n, groups, method, unbias, nsim), error = function(e) NULL)
+    tol <- if (!is.null(lsl) && !is.null(usl)) usl - lsl else NA_real_
+    if (!is.null(Qw) && is.finite(s_within) && s_within > 0) {
+        qw <- quantile(Qw, c(a, 1 - a), names = FALSE)
+        res$sigma_w <- c(s_within / qw[2], s_within / qw[1])
+        if (is.finite(tol)) { cp <- tol / (K * s_within); res$cp <- c(cp * qw[1], cp * qw[2]) }
+    }
+    c4n <- if (isTRUE(unbias)) c4_const(n) else 1
+    so  <- s / c4n
+    if (is.finite(tol)) { pp <- tol / (K * so)
+        res$pp <- c(pp * sqrt(qchisq(a, n - 1) / (n - 1)) / c4n, pp * sqrt(qchisq(1 - a, n - 1) / (n - 1)) / c4n) }
+    old_seed <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv()) else NULL
+    on.exit(if (is.null(old_seed)) { if (exists(".Random.seed", envir = globalenv())) rm(".Random.seed", envir = globalenv()) }
+            else assign(".Random.seed", old_seed, envir = globalenv()), add = TRUE)
+    set.seed(20260930L)
+    m <- if (!is.null(Qw)) length(Qw) else nsim
+    U <- rchisq(m, n - 1); Zm <- rnorm(m)
+    sT <- s * sqrt((n - 1) / U)               # GPQ for the process sigma
+    mu <- xbar - Zm * sT / sqrt(n)            # GPQ for the process mean
+    idx <- function(sig) { l <- if (!is.null(lsl)) (mu - lsl) / ((K / 2) * sig) else Inf
+                           u <- if (!is.null(usl)) (usl - mu) / ((K / 2) * sig) else Inf
+                           pmin(l, u) }
+    res$ppk <- quantile(idx(sT), c(a, 1 - a), names = FALSE)
+    if (!is.null(Qw) && is.finite(s_within) && s_within > 0)
+        res$cpk <- quantile(idx(s_within / Qw), c(a, 1 - a), names = FALSE)
+    res
+}
+
+# ── User-chosen distribution (DISTRIBUTION keyword) ──────────────────────────
+PC_DIST_MAP <- c(NORMAL="Normal", LOGNORMAL="Lognormal", LOGNORMAL3P="Lognormal3P",
+                 WEIBULL="Weibull", WEIBULL3P="Weibull3P", GAMMA="Gamma", GAMMA3P="Gamma3P",
+                 EXPONENTIAL="Exponential", LOGISTIC="Logistic", LOGLOGISTIC="Loglogistic",
+                 SEV="SEV", LEV="LEV", INVGAUSS="InvGaussian", JOHNSONSU="JohnsonSU",
+                 JOHNSONSB="JohnsonSB", BETA="Beta")
+PC_DIST_CHOICES <- c("AUTO", names(PC_DIST_MAP), "BOXCOX", "EMPIRICAL")
+
+# Fit the chosen distribution (same MLE fits as the Distribution Advisor)
+pc_fit_chosen <- function(x, dist) {
+    nm <- PC_DIST_MAP[[dist]]
+    fits <- da_fit_all(x, include_3p = grepl("3P$", nm))
+    if (is.null(fits)) return(NULL)
+    hit <- Filter(function(f) identical(f$name, nm), fits)
+    if (length(hit)) hit[[1]] else NULL
+}
+
+# Non-normal capability for one variable with the chosen distribution.
+#   fitted distributions: ISO 22514-4 percentile method + expected PPM from the fitted CDF
+#   BOXCOX: normal capability on the Box-Cox scale (given or estimated lambda), within and overall
+#   EMPIRICAL: sample percentiles + observed PPM (no distribution assumed)
+# Draw a chart into the SPSS Viewer.
+# Each chart is drawn on its own PNG device and handed to SPSS as an image file
+# with spssRGraphics.Submit(), which is what that function is for. Relying on
+# SPSS's automatic capture of the R graphics device lost the LAST chart of a run
+# (its page was never flushed), and passing plotting code to Submit() made SPSS
+# read the code's return value as a file name ("invalid 'file' argument").
+# 480 x 480 px is the size SPSS's own R graphics device uses.
+pc_draw <- function(expr, width = 480, height = 480) {
+    d <- tempfile(pattern = "pc_chart_"); dir.create(d, showWarnings = FALSE)
+    grDevices::png(file.path(d, "page%03d.png"), width = width, height = height)   # one file per page
+    dev_id <- grDevices::dev.cur()
+    err <- tryCatch({ expr; NULL }, error = function(e) e)
+    if (dev_id %in% grDevices::dev.list()) grDevices::dev.off(dev_id)
+    # submit whatever was drawn (a chart that failed part-way still shows its pages)
+    pages <- sort(list.files(d, pattern = "^page[0-9]+\\.png$", full.names = TRUE))
+    for (f in pages) if (file.info(f)$size > 0) spssRGraphics.Submit(f)
+    if (!is.null(err)) stop(err)
+    invisible(NULL)
+}
+
+# Distribution Advisor pivot tables (shown whether or not the HTML report is built)
+pc_display_advisor <- function(da_env, varlab, n_valid) {
+    # Output distribution-based capability as SPSS pivot table
+    if (exists("cap_table", envir=da_env, inherits=FALSE)) {
+        ct <- da_env$cap_table
+        for (cc in c("Pp","Ppk")) ct[[cc]] <- sprintf("%.4f", as.numeric(ct[[cc]]))
+        ct$PPM_OOSpec <- sprintf("%.1f", as.numeric(ct$PPM_OOSpec))
+        tryCatch({
+            spsspivottable.Display(
+                ct,
+                title = paste0("Distribution-Based Capability: ", varlab),
+                caption = "Distribution Advisor: capability with the best-fitting distribution. To base every capability table and chart on one distribution, choose it with DISTRIBUTION.",
+                templateName = "DISTCAPABILITY",
+                outline      = "Distribution Advisor",
+                rowdim       = "Method",
+                coldim       = "Measure")
+        }, error=function(e2) invisible(NULL))
+    }
+    # ── Full Distribution Rankings SPSS table ──────────────
+    if (exists("dist_rankings", envir=da_env, inherits=FALSE)) {
+        tryCatch({
+            dr      <- da_env$dist_rankings
+            d_alpha <- if (exists("dist_alpha", envir=da_env, inherits=FALSE)) da_env$dist_alpha else 0.05
+            n_fits  <- length(dr)
+            fmt_p_dr <- function(p) {
+                if (is.na(p) || !is.finite(p)) return("—")
+                sprintf("%.4f", p)
+            }
+            rank_tbl <- data.frame(
+                Rank         = seq_len(n_fits),
+                Distribution = sapply(dr, function(f) f$name),
+                Params       = sapply(dr, function(f) f$nparams),
+                `AD Stat`    = sapply(dr, function(f)
+                                   if (is.na(f$ad)) "—" else sprintf("%.4f", f$ad)),
+                `AD p-value` = sapply(dr, function(f) fmt_p_dr(f$ad_p)),
+                `Pass/Fail`  = sapply(dr, function(f)
+                                   if (is.na(f$ad_p)) "—"
+                                   else if (f$ad_p >= d_alpha) "Pass" else "Fail"),
+                AIC          = sapply(dr, function(f) sprintf("%.1f", f$aic)),
+                BIC          = sapply(dr, function(f) sprintf("%.1f", f$bic)),
+                `PP R²`      = sapply(dr, function(f)
+                                   if (is.na(f$pp_r2)) "—" else sprintf("%.4f", f$pp_r2)),
+                `Fitted Parameters` = sapply(dr, function(f) da_fmt_params(f)),
+                stringsAsFactors = FALSE, check.names = FALSE
+            )
+            # Mark best fit
+            rank_tbl$Rank[1] <- paste0(rank_tbl$Rank[1], " (Best)")
+            spsspivottable.Display(
+                rank_tbl,
+                title        = paste0("Full Distribution Rankings — ", varlab),
+                templateName = "DISTRANKING",
+                outline      = "Distribution Advisor",
+                caption      = paste0(
+                    "Ranked by composite score (60% AD p-value + 40% AIC rank).  ",
+                    "AD p-values: Stephens (1974) asymptotic approximation with finite-n correction.  ",
+                    sprintf("alpha = %.2f  |  n = %d", d_alpha, n_valid)))
+        }, error=function(e3) invisible(NULL))
+    }
+}
+
+pc_nonnormal <- function(x, dist, lambda, lsl, usl, K, unbias, groups, sm, alpha) {
+    x <- x[is.finite(x)]; n <- length(x)
+    p_lo <- pnorm(-K / 2); p_up <- pnorm(K / 2)
+    out <- list(ok = FALSE, dist = dist, n = n, msg = NULL, x = x, lsl = lsl, usl = usl, K = K)
+    obs_b <- if (!is.null(lsl)) mean(x < lsl) * 1e6 else NA_real_
+    obs_a <- if (!is.null(usl)) mean(x > usl) * 1e6 else NA_real_
+    out$obs <- c(obs_b, obs_a, sum(c(obs_b, obs_a), na.rm = TRUE))
+    iso <- function(q) {
+        l <- if (!is.null(lsl)) (q[2] - lsl) / (q[2] - q[1]) else NA_real_
+        u <- if (!is.null(usl)) (usl - q[2]) / (q[3] - q[2]) else NA_real_
+        list(pp = if (!is.null(lsl) && !is.null(usl)) (usl - lsl) / (q[3] - q[1]) else NA_real_,
+             ppl = l, ppu = u, ppk = min(c(l, u), na.rm = TRUE))
+    }
+    if (dist == "EMPIRICAL") {
+        q <- unname(quantile(x, c(p_lo, 0.5, p_up), type = 7))
+        if (!(q[3] > q[2] && q[2] > q[1])) { out$msg <- "the sample percentiles are not distinct (too few distinct values)"; return(out) }
+        out <- c(out, iso(q)); out$q <- q; out$exp <- out$obs
+        out$label <- "Empirical (no distribution assumed)"; out$params <- "—"
+        out$ok <- TRUE; return(out)
+    }
+    if (dist == "BOXCOX") {
+        sh <- if (min(x) <= 0) abs(min(x)) + 0.001 else 0
+        lam_est <- is.null(lambda) || !is.finite(lambda)
+        lam <- if (lam_est) boxcox_lambda(x + sh) else lambda
+        t <- bc_transform(x + sh, lam, 0)
+        if (any(!is.finite(t)) || sd(t) <= 0) { out$msg <- "the Box-Cox transformation could not be applied"; return(out) }
+        tl <- if (!is.null(lsl)) { v <- suppressWarnings(bc_transform(lsl + sh, lam, 0)); if (is.finite(v)) v else -Inf } else NULL
+        tu <- if (!is.null(usl)) { v <- suppressWarnings(bc_transform(usl + sh, lam, 0)); if (is.finite(v)) v else NA_real_ } else NULL
+        m <- mean(t); so <- sd(t); if (unbias) so <- so / c4_const(length(t))
+        sw <- tryCatch(switch(sm,
+                  POOLED = if (!is.null(groups)) compute_within_sd(t, groups, unbias) else compute_mrbar_sd(t),
+                  RBAR   = if (!is.null(groups)) compute_rbar_sd(t, groups) else compute_mrbar_sd(t),
+                  SBAR   = if (!is.null(groups)) compute_sbar_sd(t, groups) else compute_mrbar_sd(t),
+                  compute_mrbar_sd(t)), error = function(e) NA_real_)
+        if (!is.finite(sw) || sw <= 0) sw <- so
+        idx <- function(sg) { l <- if (!is.null(tl)) (m - tl) / ((K / 2) * sg) else NA_real_
+                              u <- if (!is.null(tu)) (tu - m) / ((K / 2) * sg) else NA_real_
+                              list(p = if (!is.null(tl) && !is.null(tu) && is.finite(tl) && is.finite(tu)) (tu - tl) / (K * sg) else NA_real_,
+                                   l = l, u = u, k = min(c(l, u), na.rm = TRUE)) }
+        w <- idx(sw); o <- idx(so)
+        out$pp <- o$p; out$ppl <- o$l; out$ppu <- o$u; out$ppk <- o$k
+        out$cp <- w$p; out$cpl <- w$l; out$cpu <- w$u; out$cpk <- w$k
+        eb <- if (!is.null(tl)) pnorm((tl - m) / so) * 1e6 else NA_real_
+        ea <- if (!is.null(tu)) (1 - pnorm((tu - m) / so)) * 1e6 else NA_real_
+        out$exp <- c(eb, ea, sum(c(eb, ea), na.rm = TRUE))
+        bt <- function(z) { v <- if (abs(lam) < 1e-4) exp(z) else (lam * z + 1)^(1 / lam); v - sh }
+        out$q <- c(bt(m + qnorm(p_lo) * so), bt(m), bt(m + qnorm(p_up) * so))
+        adr <- tryCatch(if (requireNamespace("nortest", quietly = TRUE) && length(t) >= 8) {
+                   a <- nortest::ad.test(t); c(a$statistic[[1]], a$p.value) } else {
+                   a <- da_ad_stat(pnorm(sort(t), mean(t), sd(t))); c(a, da_ad_pval(a, length(t))) },
+                   error = function(e) c(NA_real_, NA_real_))
+        out$ad <- adr[1]; out$ad_p <- adr[2]; out$aic <- NA_real_
+        out$label <- sprintf("Box-Cox (λ = %.3f%s)", lam, if (lam_est) ", estimated" else ", specified")
+        out$params <- sprintf("λ = %.4f; shift = %s; transformed mean = %.4f, SD = %.4f", lam,
+                              if (sh > 0) format(signif(sh, 4)) else "none", m, so)
+        out$bc <- list(t = t, lam = lam, sh = sh, tl = tl, tu = tu, m = m, so = so, sw = sw)
+        out$ok <- TRUE; return(out)
+    }
+    fi <- tryCatch(pc_fit_chosen(x, dist), error = function(e) NULL)
+    if (is.null(fi)) {
+        out$msg <- if (dist %in% c("LOGNORMAL","LOGNORMAL3P","WEIBULL","WEIBULL3P","GAMMA","GAMMA3P",
+                                   "EXPONENTIAL","LOGLOGISTIC","INVGAUSS") && min(x) <= 0)
+                       "this distribution needs all values > 0"
+                   else if (dist == "BETA" && (min(x) <= 0 || max(x) >= 1)) "the Beta distribution needs all values strictly between 0 and 1"
+                   else if (grepl("3P$", dist) && n < 10) "3-parameter fits need at least 10 observations"
+                   else "the maximum-likelihood fit did not converge"
+        return(out)
+    }
+    q <- vapply(c(p_lo, 0.5, p_up), function(pr) da_qval(fi, pr, x), numeric(1))
+    if (any(!is.finite(q)) || !(q[3] > q[2] && q[2] > q[1])) { out$msg <- "the fitted percentiles could not be computed"; return(out) }
+    out <- c(out, iso(q)); out$q <- q
+    eb <- if (!is.null(lsl)) da_pval(fi, lsl) * 1e6 else NA_real_
+    ea <- if (!is.null(usl)) (1 - da_pval(fi, usl)) * 1e6 else NA_real_
+    out$exp <- c(eb, ea, sum(c(eb, ea), na.rm = TRUE))
+    out$ad <- fi$ad; out$ad_p <- fi$ad_p; out$aic <- fi$aic
+    out$label <- fi$label; out$params <- da_fmt_params(fi); out$fit <- fi
+    out$ok <- TRUE; out
+}
+
+# Density of the chosen distribution on the ORIGINAL scale (for charts)
+pc_nn_density <- function(ni, xs) {
+    if (ni$dist == "EMPIRICAL") { d <- density(ni$x); return(approx(d$x, d$y, xs, yleft = 0, yright = 0)$y) }
+    if (ni$dist == "BOXCOX") { b <- ni$bc; z <- xs + b$sh; ok <- z > 0; y <- rep(0, length(xs))
+        tz <- bc_transform(z[ok], b$lam, 0); y[ok] <- dnorm(tz, b$m, b$so) * z[ok]^(b$lam - 1); return(y) }
+    y <- da_density_vals(ni$fit, xs); y[!is.finite(y)] <- 0; y
+}
+# Probability-plot coordinates: ordered data vs fitted quantiles (Blom positions)
+pc_nn_probplot <- function(ni) {
+    x <- sort(ni$x); n <- length(x)
+    if (n > 400) x <- x[unique(round(seq(1, n, length.out = 400)))]
+    pp <- (match(x, sort(ni$x)) - 0.375) / (n + 0.25)
+    if (ni$dist == "BOXCOX") { t <- sort(ni$bc$t); tt <- t[unique(round(seq(1, n, length.out = min(n, 400))))]
+        return(list(theo = qnorm(((seq_along(tt) - 0.375) / (length(tt) + 0.25)), ni$bc$m, ni$bc$so), obs = tt, scale = "Box-Cox scale")) }
+    list(theo = vapply(pp, function(pr) da_qval(ni$fit, pr, ni$x), numeric(1)), obs = x, scale = "original scale")
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1.1.0 shared helpers: histogram bins, capability basis (chosen distribution)
+# ══════════════════════════════════════════════════════════════════════════════
+# Histogram whose bin edges fall exactly on the specification limits, so no bar
+# straddles LSL or USL. Bins are [a, b); a value equal to USL is counted in the
+# bin that ends at USL, so values ON a limit are drawn inside the specs (they are
+# in specification). Returns an R "histogram" object (plot() and $mids/$density).
+pc_hist <- function(x, lsl = NULL, usl = NULL, nbins = NULL, xlim = NULL, breaks = NULL) {
+    x <- x[is.finite(x)]; n <- length(x)
+    if (!is.null(breaks)) {                        # given breaks (e.g. shared by several panels)
+        brks <- breaks; w <- diff(brks[1:2]); tol <- w * 1e-9
+        x <- x[x >= brks[1] - tol & x <= brks[length(brks)] + tol]; n <- max(1L, length(x))
+        idx <- findInterval(x, brks, rightmost.closed = TRUE, all.inside = TRUE)
+        if (!is.null(usl) && length(usl) && is.finite(usl)) {
+            on <- abs(x - usl) <= tol & idx > 1 & abs(brks[idx] - usl) <= tol; idx[on] <- idx[on] - 1L }
+        cnt <- tabulate(idx, nbins = length(brks) - 1L)
+        return(structure(list(breaks = brks, counts = cnt, density = cnt / (n * diff(brks)),
+                              mids = (brks[-1] + brks[-length(brks)]) / 2, xname = "x", equidist = TRUE),
+                         class = "histogram"))
+    }
+    if (is.null(nbins) || !is.finite(nbins)) nbins <- max(8L, min(30L, ceiling(sqrt(n) * 1.5)))
+    r <- range(x)
+    w <- diff(r) / nbins
+    if (!is.finite(w) || w <= 0) w <- max(abs(r[1]) * 0.01, 1e-6)
+    lsl <- if (!is.null(lsl) && length(lsl) && is.finite(lsl)) lsl else NULL
+    usl <- if (!is.null(usl) && length(usl) && is.finite(usl)) usl else NULL
+    if (!is.null(lsl) && !is.null(usl) && usl > lsl) {
+        k <- max(1L, round((usl - lsl) / w)); w <- (usl - lsl) / k; anchor <- lsl
+    } else anchor <- if (!is.null(lsl)) lsl else if (!is.null(usl)) usl else r[1]
+    tol <- w * 1e-9
+    lo <- anchor + floor((r[1] - anchor) / w + 1e-9) * w
+    hi <- anchor + ceiling((r[2] - anchor) / w - 1e-9) * w
+    if (hi <= r[2] + tol) hi <- hi + w
+    if (lo > r[1] - tol) lo <- lo - (if (lo > r[1]) w else 0)
+    brks <- seq(lo, hi + tol, by = w)
+    if (length(brks) < 2) brks <- c(lo, lo + w)
+    idx <- findInterval(x, brks, rightmost.closed = TRUE, all.inside = TRUE)
+    if (!is.null(usl)) {                           # x == USL belongs to the bin ending at USL
+        on <- abs(x - usl) <= tol & idx > 1 & abs(brks[idx] - usl) <= tol
+        idx[on] <- idx[on] - 1L
+    }
+    cnt <- tabulate(idx, nbins = length(brks) - 1L)
+    structure(list(breaks = brks, counts = cnt, density = cnt / (n * diff(brks)),
+                   mids = (brks[-1] + brks[-length(brks)]) / 2, xname = "x", equidist = TRUE),
+              class = "histogram")
+}
+
+# Capability basis of one result: the distribution every report element uses.
+pc_is_nn <- function(ri) isTRUE(ri$nnb)
+pc_basis_label <- function(ri) if (!is.null(ri$basis_lab) && nzchar(ri$basis_lab)) ri$basis_lab else "Normal"
+pc_basis_suffix <- function(ri) if (pc_is_nn(ri)) paste0(" (", pc_basis_label(ri), ")") else ""
+
+# Curves drawn over a capability histogram (original data scale)
+pc_curves <- function(ri, xs) {
+    if (pc_is_nn(ri)) {
+        y <- tryCatch(pc_nn_density(ri$nn_info, xs), error = function(e) rep(NA_real_, length(xs)))
+        return(list(list(name = paste0(pc_basis_label(ri), " fit"), y = y, col = "#2C3E50", dash = "solid", lty = 1)))
+    }
+    list(list(name = "Within (Potential)", y = dnorm(xs, ri$xbar, ri$s_within), col = "#2C3E50", dash = "solid", lty = 1),
+         list(name = "Overall",            y = dnorm(xs, ri$xbar, ri$s),        col = "#E74C3C", dash = "dash",  lty = 2))
+}
+
+# PPM triples c(below LSL, above USL, total): observed (data), expected overall and
+# expected within, all on the basis distribution (within is NA for a fitted
+# non-normal distribution: within-subgroup capability is not defined for it).
+pc_ppm <- function(ri, lsl, usl) {
+    tri <- function(b, a) c(b, a, if (all(is.na(c(b, a)))) NA_real_ else sum(c(b, a), na.rm = TRUE))
+    d <- ri$data; n <- length(d)
+    obs <- tri(if (!is.null(lsl)) sum(d < lsl) / n * 1e6 else NA_real_,
+               if (!is.null(usl)) sum(d > usl) / n * 1e6 else NA_real_)
+    if (pc_is_nn(ri)) {
+        ni <- ri$nn_info
+        ov <- tri(if (!is.null(lsl)) ni$exp[1] else NA_real_, if (!is.null(usl)) ni$exp[2] else NA_real_)
+        wi <- c(NA_real_, NA_real_, NA_real_)
+        if (identical(ni$dist, "BOXCOX") && !is.null(ni$bc$sw)) {
+            b <- ni$bc
+            wi <- tri(if (!is.null(b$tl)) pnorm((b$tl - b$m) / b$sw) * 1e6 else NA_real_,
+                      if (!is.null(b$tu)) (1 - pnorm((b$tu - b$m) / b$sw)) * 1e6 else NA_real_)
+        }
+        return(list(obs = obs, ov = ov, wi = wi))
+    }
+    nrm <- function(s) if (is.finite(s) && s > 0)
+        tri(if (!is.null(lsl)) pnorm((lsl - ri$xbar) / s) * 1e6 else NA_real_,
+            if (!is.null(usl)) (1 - pnorm((usl - ri$xbar) / s)) * 1e6 else NA_real_) else rep(NA_real_, 3)
+    list(obs = obs, ov = nrm(ri$s), wi = nrm(ri$s_within))
+}
+
+# 1.2.0 misuse guards ────────────────────────────────────────────────────────
+# Quick screen for distributions that fit (2-parameter fits only, so it is fast);
+# returns the passing distributions usable in this procedure, best AD p first.
+pc_quick_alternatives <- function(x, alpha, exclude = character(0), k = 3) {
+    fits <- tryCatch(da_fit_all(x[is.finite(x)], alpha = alpha, include_3p = FALSE), error = function(e) NULL)
+    if (!length(fits)) return(list())
+    keys <- setNames(names(PC_DIST_MAP), unname(PC_DIST_MAP))
+    # 2-parameter screen: the 4-parameter Johnson families fit almost anything,
+    # including mixtures, so they are left to Distribution Identification (1.2.2)
+    ok <- Filter(function(f) !is.na(keys[f$name]) && !(f$name %in% c(exclude, "JohnsonSU", "JohnsonSB")) &&
+                     is.finite(f$ad_p %||% NA) && f$ad_p >= alpha, fits)
+    ok <- ok[order(-vapply(ok, function(f) f$ad_p, numeric(1)))]
+    lapply(ok[seq_len(min(k, length(ok)))], function(f) list(label = f$label, key = unname(keys[f$name]), p = f$ad_p))
+}
+# Stability in data order, distribution-free: runs test about the median and a
+# shift test between the first and second half. Returns p-values.
+pc_stability <- function(x) {
+    x <- x[is.finite(x)]; n <- length(x)
+    side <- sign(x - median(x)); side <- side[side != 0]
+    n1 <- sum(side > 0); n2 <- sum(side < 0); R <- 1 + sum(diff(side) != 0)
+    mu <- 1 + 2 * n1 * n2 / (n1 + n2); vr <- 2 * n1 * n2 * (2 * n1 * n2 - n1 - n2) / ((n1 + n2)^2 * (n1 + n2 - 1))
+    p_runs <- if (n1 > 1 && n2 > 1 && is.finite(vr) && vr > 0) 2 * pnorm(-abs((R - mu) / sqrt(vr))) else NA_real_
+    h <- floor(n / 2)
+    p_shift <- if (n >= 20) tryCatch(suppressWarnings(wilcox.test(x[1:h], x[(h + 1):n])$p.value), error = function(e) NA_real_) else NA_real_
+    list(runs = p_runs, shift = p_shift)
+}
+PC_DISTID_HINT <- "Analyze > Quality Control > Distribution Identification (STATS DISTRIBUTION IDENTIFICATION)"
+
+# Goodness-of-fit summary for the basis distribution (replaces the normality box
+# in reports when a non-normal distribution is used): list(test, stat, p, ok)
+pc_fit_summary <- function(ri, alpha = 0.05) {
+    if (pc_is_nn(ri)) {
+        ni <- ri$nn_info
+        p <- ni$ad_p %||% NA_real_
+        return(list(test = if (identical(ni$dist, "EMPIRICAL")) "No distribution assumed"
+                           else paste0("Fit: ", pc_basis_label(ri), " (Anderson-Darling)"),
+                    stat_lab = "AD statistic", stat = ni$ad %||% NA_real_, p = p,
+                    ok = !is.finite(p) || p >= alpha,
+                    decision = if (!is.finite(p)) "Not assessed" else if (p >= alpha) "Adequate fit" else "Poor fit"))
+    }
+    d <- ri$data; d <- if (length(d) > 5000) d[round(seq(1, length(d), length.out = 5000))] else d
+    sw <- tryCatch(shapiro.test(d), error = function(e) NULL)
+    p <- if (is.null(sw)) NA_real_ else sw$p.value
+    list(test = "Normality (Shapiro-Wilk)", stat_lab = "W statistic",
+         stat = if (is.null(sw)) NA_real_ else unname(sw$statistic), p = p,
+         ok = is.finite(p) && p > alpha,
+         decision = if (!is.finite(p)) "—" else if (p > alpha) "Normal" else "Non-normal")
+}
+
+# Medcouple (Brys, Hubert & Struyf 2004): robust skewness, insensitive to a few
+# outliers. Under normality MC is approx N(0, 1.25/n).
+medcouple <- function(x) {
+    x <- sort(x[is.finite(x)])
+    if (length(x) > 3000) x <- x[round(seq(1, length(x), length.out = 3000))]
+    m <- median(x); lo <- x[x <= m]; hi <- x[x >= m]
+    h <- outer(hi, lo, function(a, b) ifelse(a == b, 0, ((a - m) - (m - b)) / (a - b)))
+    median(h)
+}
+
+# Per-subgroup summary, subgroups in order of first appearance in the data
+subgroup_stats <- function(data, groups) {
+    ok <- !is.na(groups) & is.finite(data)
+    g  <- as.character(groups[ok]); x <- data[ok]
+    lv <- unique(g)
+    do.call(rbind, lapply(lv, function(l) { v <- x[g == l]
+        data.frame(group = l, n = length(v), mean = mean(v),
+                   sd = if (length(v) > 1) sd(v) else NA_real_,
+                   range = if (length(v) > 1) diff(range(v)) else NA_real_,
+                   stringsAsFactors = FALSE) }))
+}
+
+# Xbar-R / Xbar-S chart limits consistent with the within-sigma used for Cp/Cpk.
+# R chart for SIGMAMETHOD=RBAR (subgroups <= 25), otherwise S chart.
+# Limits are per subgroup, so unequal subgroup sizes are handled exactly.
+xbar_chart_calc <- function(data, groups, sigma_w, method) {
+    sg <- subgroup_stats(data, groups)
+    if (is.null(sg)) return(NULL)
+    sg <- sg[sg$n >= 2, , drop = FALSE]
+    if (nrow(sg) < 2 || !is.finite(sigma_w) || sigma_w <= 0) return(NULL)
+    type <- if (identical(method, "RBAR") && max(sg$n) <= 25) "R" else "S"
+    gm   <- sum(sg$n * sg$mean) / sum(sg$n)
+    se   <- sigma_w / sqrt(sg$n)
+    x_ucl <- gm + 3 * se; x_lcl <- gm - 3 * se
+    if (type == "R") {
+        d2v <- vapply(sg$n, d2_const, numeric(1)); d3v <- vapply(sg$n, d3_const, numeric(1))
+        stat <- sg$range; cl <- d2v * sigma_w
+        ucl <- (d2v + 3 * d3v) * sigma_w; lcl <- pmax(0, (d2v - 3 * d3v) * sigma_w)
+    } else {
+        c4v <- vapply(sg$n, c4_const, numeric(1))
+        stat <- sg$sd; cl <- c4v * sigma_w
+        ucl <- sigma_w * (c4v + 3 * sqrt(1 - c4v^2)); lcl <- pmax(0, sigma_w * (c4v - 3 * sqrt(1 - c4v^2)))
+    }
+    list(type = type, sg = sg, grand = gm, x_ucl = x_ucl, x_lcl = x_lcl,
+         stat = stat, cl = cl, ucl = ucl, lcl = lcl, sigma_w = sigma_w, method = method,
+         x_ooc = which(sg$mean > x_ucl | sg$mean < x_lcl),
+         d_ooc = which(stat > ucl | stat < lcl),
+         equal_n = length(unique(sg$n)) == 1)
+}
+
 compute_rbar_sd <- function(data, groups) {
     lvls <- unique(groups[!is.na(groups)])
     ranges <- numeric(0); sizes <- numeric(0)
@@ -440,11 +1002,11 @@ compute_rbar_sd <- function(data, groups) {
         }
     }
     if (length(ranges) == 0) return(NA_real_)
-    rbar    <- mean(ranges)
-    nbar    <- mean(sizes)
-    d2v     <- d2_const(nbar)
-    if (!is.finite(d2v) || d2v <= 0) return(NA_real_)
-    rbar / d2v
+    # mean of R_i / d2(n_i): identical to Rbar/d2(n) for equal subgroup sizes, and
+    # unbiased for unequal sizes (d2 of the average size was used before)
+    d2v <- vapply(sizes, d2_const, numeric(1))
+    if (any(!is.finite(d2v) | d2v <= 0)) return(NA_real_)
+    mean(ranges / d2v)
 }
 
 # S-bar / c4: average the subgroup standard deviations, then divide by
@@ -463,11 +1025,11 @@ compute_sbar_sd <- function(data, groups) {
         }
     }
     if (length(sds) == 0) return(NA_real_)
-    sbar <- mean(sds)
-    nbar <- mean(sizes)
-    c4v  <- c4_const(nbar)
-    if (!is.finite(c4v) || c4v <= 0) return(NA_real_)
-    sbar / c4v
+    # mean of s_i / c4(n_i): identical to Sbar/c4(n) for equal subgroup sizes,
+    # unbiased for unequal sizes
+    c4v <- vapply(sizes, c4_const, numeric(1))
+    if (any(!is.finite(c4v) | c4v <= 0)) return(NA_real_)
+    mean(sds / c4v)
 }
 
 # Moving-Range-bar / d2(2): the individuals (I-MR chart) estimator, used when
@@ -520,6 +1082,47 @@ boxcox_lambda <- function(data) {
 }
 
 # Apply Box-Cox transform to a value (data or limit)
+# Profile-likelihood confidence interval for the Box-Cox lambda (same grid and
+# log-likelihood as boxcox_lambda): {lambda : ll(lambda) >= max - qchisq(conf,1)/2}
+boxcox_lambda_ci <- function(data, conf = 0.95) {
+    data <- data[!is.na(data) & data > 0]
+    n <- length(data)
+    if (n < 4) return(c(NA_real_, NA_real_))
+    lx <- log(data); slx <- sum(lx)
+    grid <- seq(-2, 2, by = 0.01)
+    ll <- vapply(grid, function(lam) {
+        y <- if (abs(lam) < 1e-8) lx else (data^lam - 1) / lam
+        s2 <- mean((y - mean(y))^2)
+        if (!is.finite(s2) || s2 <= 0) -Inf else -(n/2) * log(s2) + (lam - 1) * slx
+    }, numeric(1))
+    ok <- is.finite(ll) & ll >= max(ll[is.finite(ll)]) - qchisq(conf, 1) / 2
+    if (!any(ok)) return(c(NA_real_, NA_real_))
+    range(grid[ok])
+}
+
+# Generalized ESD (Rosner 1983): detects up to r outliers without the masking
+# that makes a single Grubbs test miss clustered outliers.
+gesd_outliers <- function(x, alpha = 0.05, r = NULL) {
+    n <- length(x)
+    if (is.null(r)) r <- max(1L, min(10L, floor(n / 10)))
+    r <- min(r, n - 3L)
+    if (r < 1L) return(integer(0))
+    idx <- seq_len(n); xs <- x; found <- integer(0); R <- lam <- numeric(r)
+    for (i in seq_len(r)) {
+        m <- mean(xs); sdv <- sd(xs)
+        if (!is.finite(sdv) || sdv <= 0) { r <- i - 1L; break }
+        j <- which.max(abs(xs - m))
+        R[i] <- abs(xs[j] - m) / sdv
+        nn <- n - i + 1
+        tq <- qt(1 - alpha / (2 * nn), df = nn - 2)
+        lam[i] <- (nn - 1) * tq / sqrt((nn - 2 + tq^2) * nn)
+        found <- c(found, idx[j]); xs <- xs[-j]; idx <- idx[-j]
+    }
+    if (r < 1L) return(integer(0))
+    k <- which(R[seq_len(r)] > lam[seq_len(r)])
+    if (!length(k)) integer(0) else found[seq_len(max(k))]
+}
+
 bc_transform <- function(x, lambda, shift = 0) {
     x <- x + shift
     if (any(x <= 0, na.rm = TRUE)) return(rep(NA_real_, length(x)))
@@ -529,7 +1132,7 @@ bc_transform <- function(x, lambda, shift = 0) {
 # Capability grade: returns list(grade, colour, action)
 grade_cap <- function(v) {
     if (is.na(v)) return(list(grade = "N/A",          col = "#95A5A6",
-                              action = "No spec limit"))
+                              action = "Not computed (no spec limit or no variation)"))
     if (v >= 1.67) return(list(grade = "Excellent",   col = "#1E8449",
                                action = "World class — maintain"))
     if (v >= 1.33) return(list(grade = "Capable",     col = "#27AE60",
@@ -594,7 +1197,8 @@ pinvgauss_ <- function(q, mean=1, shape=1, lower.tail=TRUE) {
     q  <- pmax(q, .Machine$double.eps)
     t1 <- sqrt(shape/q)*(q/mean - 1)
     t2 <- -sqrt(shape/q)*(q/mean + 1)
-    p  <- pnorm(t1) + exp(2*shape/mean)*pnorm(t2)
+    p  <- pnorm(t1) + exp(2*shape/mean + pnorm(t2, log.p=TRUE))
+    p  <- pmin(1, pmax(0, p))
     if (lower.tail) p else 1 - p
 }
 
@@ -611,24 +1215,21 @@ da_ad_stat <- function(Fn_sorted) {
 # Approximate p-value for composite-hypothesis AD test (Stephens 1974)
 # Log-linear interpolation in standard breakpoint table
 da_ad_pval <- function(A2, n=Inf) {
-    if (is.na(A2) || !is.finite(A2) || A2 <= 0) return(NA_real_)
-    if (is.finite(n) && n > 3)
-        A2 <- A2 * (1 + 4/n - 25/n^2)   # finite-n correction
-    tbl <- rbind(
-        c(0.200,0.999),c(0.243,0.900),c(0.284,0.750),c(0.341,0.500),
-        c(0.396,0.250),c(0.481,0.150),c(0.631,0.100),c(0.752,0.050),
-        c(1.035,0.025),c(1.159,0.010),c(2.492,0.005),c(3.857,0.001)
-    )
-    if (A2 <= tbl[1,1]) return(0.999)
-    if (A2 >= tbl[nrow(tbl),1]) return(0.0005)
-    idx <- findInterval(A2, tbl[,1])
-    x0 <- tbl[idx,1]; x1 <- tbl[idx+1,1]
-    p0 <- tbl[idx,2]; p1 <- tbl[idx+1,2]
-    t  <- (A2 - x0)/(x1 - x0)
-    exp(log(p0) + t*(log(p1) - log(p0)))
+    # D'Agostino & Stephens (1986) approximation with the small-sample
+    # modification A* = A2(1 + 0.75/n + 2.25/n^2) -- the same formula as
+    # nortest::ad.test. The previous lookup table mixed critical values from
+    # different cases and mislabelled several of them (e.g. 1.035 is the 1%
+    # point, not 2.5%), so p-values and the ranking weight built on them were off.
+    if (is.na(A2) || !is.finite(A2) || A2 < 0) return(NA_real_)
+    AA <- if (is.finite(n) && n > 0) A2 * (1 + 0.75/n + 2.25/n^2) else A2
+    p <- if (AA < 0.2)       1 - exp(-13.436 + 101.14 * AA - 223.73 * AA^2)
+         else if (AA < 0.34) 1 - exp(-8.318 + 42.796 * AA - 59.938 * AA^2)
+         else if (AA < 0.6)  exp(0.9177 - 4.279 * AA - 1.38 * AA^2)
+         else if (AA < 10)   exp(1.2937 - 5.709 * AA + 0.0186 * AA^2)
+         else 3.7e-24
+    max(0, min(1, p))
 }
 
-# PP-plot R² (empirical vs theoretical probability quantiles)
 da_pp_r2 <- function(dat, pfun, params) {
     tryCatch({
         n  <- length(dat); x <- sort(dat); i <- seq_len(n)
@@ -660,7 +1261,33 @@ da_fit_mle <- function(dat, dfun, pfun, start, lower=NULL, upper=NULL) {
             optim(unlist(start), negll, method="Nelder-Mead",
                   control=list(maxit=3000, reltol=1e-10))
     }, error=function(e) NULL)
-    if (is.null(opt) || opt$convergence > 1) return(NULL)
+    # 1.1.0: for strictly positive parameters also search in log-parameter space.
+    # Bound-constrained L-BFGS-B in raw units stalls when the parameters differ by
+    # orders of magnitude (low-variability data: Weibull shape ~250, Gamma shape
+    # ~5e4), which left Weibull stuck at its start value and made Gamma fail. The
+    # log-space search is scale-free; the better of the two fits is kept, so a fit
+    # is never worse than before.
+    if (!is.null(lower) && length(lower) == length(start) && all(is.finite(lower) & lower > 0)) {
+        negll_log <- function(t) negll(pmax(exp(t), lower))
+        starts <- list(log(pmax(unlist(start), lower)))
+        if (!is.null(opt) && all(is.finite(opt$par))) starts <- c(starts, list(log(pmax(opt$par, lower))))
+        for (st in starts) {
+            o2 <- tryCatch({
+                a <- if (length(st) == 1)
+                         optim(st, negll_log, method="BFGS", control=list(maxit=1000, reltol=1e-14))
+                     else optim(st, negll_log, method="Nelder-Mead", control=list(maxit=6000, reltol=1e-12))
+                b <- tryCatch(optim(a$par, negll_log, method="BFGS", control=list(maxit=500, reltol=1e-14)),
+                              error=function(e) a)
+                if (is.finite(b$value) && b$value <= a$value) b else a
+            }, error=function(e) NULL)
+            if (!is.null(o2) && is.finite(o2$value) && o2$value < 1e14 &&
+                (is.null(opt) || !is.finite(opt$value) || opt$value >= 1e14 || o2$value < opt$value - 1e-9)) {
+                opt <- list(par = setNames(pmax(exp(o2$par), lower), names(start)), value = o2$value, convergence = 0L)
+            }
+        }
+    }
+    # 1e15 is the penalty returned for infeasible parameters: such a "fit" failed
+    if (is.null(opt) || opt$convergence > 1 || !is.finite(opt$value) || opt$value >= 1e14) return(NULL)
     params  <- setNames(opt$par, names(start))
     loglik  <- -opt$value
     if (!is.finite(loglik)) return(NULL)
@@ -690,9 +1317,9 @@ da_density_vals <- function(fi, x_seq) {
             "Cauchy"      = dcauchy(x_seq, p["location"],p["scale"]),
             "SEV"         = dsev_(x_seq, p["mu"],       p["sigma"]),
             "LEV"         = dlev_(x_seq, p["mu"],       p["sigma"]),
-            "Lognormal"   = dlnorm(pmax(xs,1e-15), p["meanlog"],p["sdlog"]),
-            "Weibull"     = dweibull(pmax(xs,1e-15), p["shape"],p["scale"]),
-            "Gamma"       = dgamma(pmax(xs,1e-15),  p["shape"],p["rate"]),
+            "Lognormal"   = , "Lognormal3P" = dlnorm(pmax(xs,1e-15), p["meanlog"],p["sdlog"]),
+            "Weibull"     = , "Weibull3P"   = dweibull(pmax(xs,1e-15), p["shape"],p["scale"]),
+            "Gamma"       = , "Gamma3P"     = dgamma(pmax(xs,1e-15),  p["shape"],p["rate"]),
             "Exponential" = dexp(pmax(xs,1e-15),    p["rate"]),
             "Loglogistic" = dllogis_(pmax(xs,1e-15),p["shape"],p["scale"]),
             "InvGaussian" = dinvgauss_(pmax(xs,1e-15),p["mean"],p["shape"]),
@@ -876,7 +1503,7 @@ da_fit_all <- function(dat, alpha=0.05, include_3p=TRUE) {
     # ── Strictly-positive distributions ──────────────────────────────────────
     if (all_pos) {
         # 6. Lognormal (2P) — closed-form MLE
-        ld <- log(dat); lmn <- mean(ld); lsd <- sd(ld)
+        ld <- log(dat); lmn <- mean(ld); lsd <- sqrt(mean((ld - lmn)^2))   # MLE (divisor n), as the 3P profile fit
         ll_ln <- sum(dlnorm(dat,lmn,lsd,log=TRUE))
         add_fit(list(params=c(meanlog=lmn,sdlog=lsd), loglik=ll_ln,
                      aic=-2*ll_ln+4, bic=-2*ll_ln+2*log(n),
@@ -888,7 +1515,7 @@ da_fit_all <- function(dat, alpha=0.05, include_3p=TRUE) {
 
         # 7. Weibull (2P)
         add_fit(da_fit_mle(dat, dweibull, pweibull,
-                           list(shape=max(mn^2/vr,0.5), scale=mn),
+                           list(shape=min(max(1.2*mn/sd_,0.5),1e5), scale=mn),
                            lower=c(1e-3,1e-6)),
                 "Weibull","Weibull (2P)")
 
@@ -928,26 +1555,58 @@ da_fit_all <- function(dat, alpha=0.05, include_3p=TRUE) {
 
     # ── 3-parameter (threshold) variants ─────────────────────────────────────
     if (include_3p && all_pos && n >= 10) {
-        theta <- mn_ * 0.95   # location shift: 95% of minimum
+        # Threshold: profile-likelihood (lognormal) estimate below the minimum,
+        # instead of the fixed 0.95 * min (meaningless for data far from zero,
+        # e.g. data near 1000 with SD 1 gave a threshold of 950). The old value is
+        # kept whenever it gives the higher likelihood, so the fit never gets worse.
+        theta0 <- mn_ * 0.95
+        prof_ln <- function(th) {
+            d <- dat - th
+            if (any(d <= 0)) return(-Inf)
+            ld <- log(d); s_ <- sqrt(mean((ld - mean(ld))^2))
+            if (!is.finite(s_) || s_ <= 0) return(-Inf)
+            sum(dlnorm(d, mean(ld), s_, log=TRUE))
+        }
+        sc_  <- max(mx_ - mn_, sd_)
+        th_o <- tryCatch(optimize(prof_ln, c(mn_ - 10*sc_, mn_ - 1e-3*sc_), maximum=TRUE),
+                         error=function(e) NULL)
+        theta <- if (!is.null(th_o) && is.finite(th_o$objective) &&
+                     th_o$objective > prof_ln(theta0) && th_o$maximum < mn_) th_o$maximum else theta0
 
         # 13. Weibull (3P)
         d3 <- dat - theta
-        if (all(d3 > 0)) {
-            mn3 <- mean(d3); vr3 <- var(d3)
-            fi3 <- da_fit_mle(d3, dweibull, pweibull,
-                              list(shape=max(mn3^2/vr3,0.5), scale=mn3),
-                              lower=c(1e-3,1e-6))
-            if (!is.null(fi3)) {
-                fi3$loc3 <- theta; fi3$name <- "Weibull3P"
-                fi3$label <- "Weibull (3P)"; fi3$nparams <- 3L
-                fi3$aic <- fi3$aic + 2; fi3$bic <- fi3$bic + log(n)
-                results[[length(results)+1]] <- fi3
+        # Weibull / Gamma 3P: own profile-likelihood threshold (best of the old
+        # 0.95*min, the lognormal threshold and this distribution's own optimum)
+        fit3p <- function(dfun, pfun, startf, lower) {
+            fit_at <- function(th) {
+                d <- dat - th
+                if (any(d <= 0)) return(NULL)
+                f <- tryCatch(da_fit_mle(d, dfun, pfun, startf(d), lower=lower), error=function(e) NULL)
+                if (!is.null(f)) f$th <- th
+                f
             }
+            ll_at <- function(th) { f <- fit_at(th); if (is.null(f)) -1e300 else f$loglik }
+            cands <- list(fit_at(theta0), fit_at(theta))
+            o <- tryCatch(optimize(ll_at, c(mn_ - 10*sc_, mn_ - 1e-3*sc_), maximum=TRUE, tol=1e-4*sc_),
+                          error=function(e) NULL)
+            if (!is.null(o)) cands <- c(cands, list(fit_at(o$maximum)))
+            cands <- Filter(Negate(is.null), cands)
+            if (!length(cands)) return(NULL)
+            cands[[which.max(vapply(cands, function(f) f$loglik, numeric(1)))]]
+        }
+        fi3 <- fit3p(dweibull, pweibull,
+                     function(d) list(shape=min(max(1.2*mean(d)/sd(d),0.5),200), scale=mean(d)),
+                     c(1e-3,1e-6))
+        if (!is.null(fi3)) {
+            fi3$loc3 <- fi3$th; fi3$th <- NULL; fi3$name <- "Weibull3P"
+            fi3$label <- "Weibull (3P)"; fi3$nparams <- 3L
+            fi3$aic <- fi3$aic + 2; fi3$bic <- fi3$bic + log(n)
+            results[[length(results)+1]] <- fi3
         }
 
         # 14. Lognormal (3P)
         if (all(d3 > 0)) {
-            ld3 <- log(d3); lm3 <- mean(ld3); ls3 <- sd(ld3)
+            ld3 <- log(d3); lm3 <- mean(ld3); ls3 <- sqrt(mean((ld3 - lm3)^2))   # MLE, as the profile
             ll3 <- sum(dlnorm(d3,lm3,ls3,log=TRUE))
             ad3 <- da_ad_stat(plnorm(sort(d3),lm3,ls3))
             results[[length(results)+1]] <- list(
@@ -960,17 +1619,14 @@ da_fit_all <- function(dat, alpha=0.05, include_3p=TRUE) {
         }
 
         # 15. Gamma (3P)
-        if (all(d3 > 0)) {
-            mn3 <- mean(d3); vr3 <- var(d3)
-            fi3g <- da_fit_mle(d3, dgamma, pgamma,
-                               list(shape=max(mn3^2/vr3,0.5), rate=max(mn3/vr3,1e-6)),
-                               lower=c(1e-3,1e-9))
-            if (!is.null(fi3g)) {
-                fi3g$loc3 <- theta; fi3g$name <- "Gamma3P"
-                fi3g$label <- "Gamma (3P)"; fi3g$nparams <- 3L
-                fi3g$aic <- fi3g$aic + 2; fi3g$bic <- fi3g$bic + log(n)
-                results[[length(results)+1]] <- fi3g
-            }
+        fi3g <- fit3p(dgamma, pgamma,
+                      function(d) list(shape=max(mean(d)^2/var(d),0.5), rate=max(mean(d)/var(d),1e-6)),
+                      c(1e-3,1e-9))
+        if (!is.null(fi3g)) {
+            fi3g$loc3 <- fi3g$th; fi3g$th <- NULL; fi3g$name <- "Gamma3P"
+            fi3g$label <- "Gamma (3P)"; fi3g$nparams <- 3L
+            fi3g$aic <- fi3g$aic + 2; fi3g$bic <- fi3g$bic + log(n)
+            results[[length(results)+1]] <- fi3g
         }
     }
 
@@ -994,7 +1650,7 @@ da_fit_all <- function(dat, alpha=0.05, include_3p=TRUE) {
 
 da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
                              alpha=0.05, include_3p=TRUE, plt_div_fn=NULL,
-                             out_env=NULL, sigma_mult=6.0, sigma_half=3.0) {
+                             out_env=NULL, sigma_mult=6.0, sigma_half=3.0, unbias=TRUE) {
     tryCatch({
         fits <- da_fit_all(dat, alpha=alpha, include_3p=include_3p)
         if (is.null(fits) || length(fits) == 0) return("")
@@ -1119,9 +1775,10 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
             p_str <- if (is.na(fi$ad_p)) "AD N/A" else sprintf("p=%.4f", fi$ad_p)
             badge <- if (!is.na(fi$ad_p) && fi$ad_p >= alpha) "✔ PASS" else "✖ FAIL"
 
+            hg <- pc_hist(dat, lsl_val, usl_val, n_bins)
             gi <- plotly::plot_ly() %>%
-                plotly::add_histogram(
-                    x=dat, histnorm="probability density", nbinsx=n_bins,
+                plotly::add_bars(
+                    x=hg$mids, y=hg$density, width=diff(hg$breaks[1:2])*0.97,
                     marker=list(color="rgba(174,214,241,0.65)",
                                 line=list(color="rgba(93,173,226,0.8)",width=0.7)),
                     showlegend=FALSE, name="Data")
@@ -1133,8 +1790,7 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
                     showlegend=FALSE, name=fi$label)
 
             # Spec limits as scatter traces — yref="paper" shapes break in subplot()
-            y_sl <- max(c(hist(dat, plot=FALSE, breaks=n_bins)$density,
-                          yd[is.finite(yd)]), na.rm=TRUE) * 1.25
+            y_sl <- max(c(hg$density, yd[is.finite(yd)]), na.rm=TRUE) * 1.25
             if (!is.null(lsl_val) && is.finite(lsl_val))
                 gi <- plotly::add_trace(gi,
                     x=c(lsl_val, lsl_val), y=c(0, y_sl),
@@ -1148,11 +1804,14 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
                     line=list(color="#27AE60", dash="dashdot", width=1.8),
                     showlegend=FALSE, visible=FALSE, name="USL")
 
+            # Panel title as a paper-referenced annotation: subplot() keeps these
+            # (it drops each panel's layout title, which left the panels unlabelled)
             plotly::layout(gi,
-                title=list(
-                    text=sprintf("<b>%d. %s</b><br><span style='font-size:10px;color:%s'>%s &bull; %s</span>",
+                annotations=list(list(
+                    text=sprintf("<b>%d. %s</b>  <span style='color:%s'>%s • %s</span>",
                                  i, fi$label, col_i, p_str, badge),
-                    font=list(size=11, color="#2C3E50"), x=0.5, xanchor="center"),
+                    x=0.5, y=1.0, xref="paper", yref="paper", xanchor="center", yanchor="bottom",
+                    showarrow=FALSE, font=list(size=11, color="#2C3E50"))),
                 xaxis=list(title="", showgrid=TRUE, gridcolor="#F0F0F0", zeroline=FALSE),
                 yaxis=list(title=if(i%%2==1)"Density"else"",
                            showgrid=TRUE, gridcolor="#F0F0F0", zeroline=FALSE),
@@ -1164,7 +1823,7 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
         p_gallery <- tryCatch(
             plotly::subplot(gal_plots, nrows=n_rows_g,
                             shareX=FALSE, shareY=FALSE,
-                            titleX=FALSE, titleY=TRUE, margin=0.08),
+                            titleX=FALSE, titleY=TRUE, margin=c(0.05, 0.05, 0.07, 0.05)),
             error=function(e) gal_plots[[1]])
         p_gallery <- plotly::layout(p_gallery,
             title=list(
@@ -1398,35 +2057,39 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
                 pct_usl <- max(0, min(pct_usl, 1))
                 pnc_pct  <- (pct_lsl + (1 - pct_usl)) * 1e6  # PPM
                 # Equivalent normal z-scores → Cp / Cpk
+                # signed: Z_L = -qnorm(F(LSL)), Z_U = qnorm(F(USL)); negative when the
+                # median is outside the limit (abs() previously flipped the sign)
                 z_lsl_pct <- if (!is.null(lsl_val) && is.finite(lsl_val))
-                                 abs(qnorm(pct_lsl)) else NA_real_
+                                 -qnorm(pct_lsl) else NA_real_
                 z_usl_pct <- if (!is.null(usl_val) && is.finite(usl_val))
-                                 abs(qnorm(da_pval(best, usl_val))) else NA_real_
-                cpk_pct <- min(z_lsl_pct, z_usl_pct, na.rm=TRUE) / sigma_half
+                                 qnorm(pct_usl) else NA_real_
+                # ISO 22514-4 percentile (quantile) method on the fitted distribution:
+                #   Pp  = (USL - LSL) / (X_up - X_lo)
+                #   Ppk = min((USL - X_50) / (X_up - X_50), (X_50 - LSL) / (X_50 - X_lo))
+                # with X_lo/X_up the 0.135% / 99.865% points for SIGMA = 6 (Phi(-/+K/2) in general)
+                q_up  <- da_qval(best, pnorm(sigma_half), dat)
+                q_lo  <- da_qval(best, pnorm(-sigma_half), dat)
+                q_med <- da_qval(best, 0.5, dat)
+                cpk_pct <- if (is.finite(q_up) && is.finite(q_lo) && is.finite(q_med) && q_up > q_med && q_med > q_lo)
+                               min(if (!is.null(usl_val) && is.finite(usl_val)) (usl_val - q_med) / (q_up - q_med) else Inf,
+                                   if (!is.null(lsl_val) && is.finite(lsl_val)) (q_med - lsl_val) / (q_med - q_lo) else Inf)
+                           else NA_real_
+                if (!is.finite(cpk_pct)) cpk_pct <- NA_real_
                 cp_pct  <- if (!is.null(lsl_val) && !is.null(usl_val) &&
-                                is.finite(lsl_val) && is.finite(usl_val)) {
-                    q_999 <- da_qval(best, 0.99865, dat)
-                    q_001 <- da_qval(best, 0.00135, dat)
-                    if (is.finite(q_999) && is.finite(q_001) && q_999 > q_001)
-                        (usl_val - lsl_val) / (q_999 - q_001)
-                    else NA_real_
-                } else NA_real_
+                                is.finite(lsl_val) && is.finite(usl_val) &&
+                                is.finite(q_up) && is.finite(q_lo) && q_up > q_lo)
+                               (usl_val - lsl_val) / (q_up - q_lo) else NA_real_
 
                 # Transform-based Cp/Cpk: Box-Cox transform data → normal capability
                 bc_cp <- NA_real_; bc_cpk <- NA_real_; bc_ppm <- NA_real_
                 bc_lambda_used <- NA_real_
                 if (all(dat > 0)) tryCatch({
                     # Find best Box-Cox lambda
-                    best_ll <- -Inf; best_lam <- 1
-                    for (lam in seq(-2, 2, by=0.1)) {
-                        xt <- if (abs(lam) < 1e-6) log(dat) else (dat^lam - 1)/lam
-                        ll <- sum(dnorm(xt, mean(xt), sd(xt), log=TRUE)) +
-                              (lam - 1) * sum(log(dat))
-                        if (is.finite(ll) && ll > best_ll) { best_ll <- ll; best_lam <- lam }
-                    }
+                    best_lam <- boxcox_lambda(dat)   # same estimator as the main Box-Cox table
                     bc_lambda_used <- best_lam
                     xt  <- if (abs(best_lam) < 1e-6) log(dat) else (dat^best_lam - 1)/best_lam
                     xmu <- mean(xt); xsd <- sd(xt)
+                    if (isTRUE(unbias) && length(xt) >= 2) xsd <- xsd / c4_const(length(xt))
                     lsl_t <- if (!is.null(lsl_val) && is.finite(lsl_val) && lsl_val > 0)
                                  if (abs(best_lam) < 1e-6) log(lsl_val)
                                  else (lsl_val^best_lam - 1)/best_lam else NA_real_
@@ -1458,8 +2121,8 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
                     '<table style="width:100%;border-collapse:collapse;margin-bottom:10px;font-size:12px">',
                     '<thead><tr>',
                     '<th style="', row_style_h, '">Method</th>',
-                    '<th style="', row_style_h, '">Cp</th>',
-                    '<th style="', row_style_h, '">Cpk</th>',
+                    '<th style="', row_style_h, '">Pp</th>',
+                    '<th style="', row_style_h, '">Ppk</th>',
                     '<th style="', row_style_h, '">Est. PPM OOSpec</th>',
                     '<th style="', row_style_h, '">Notes</th>',
                     '</tr></thead><tbody>',
@@ -1468,7 +2131,7 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
                     '<td style="', row_style_a, '">', fmt_val(cp_pct),  '</td>',
                     '<td style="', row_style_a, '">', fmt_val(cpk_pct), '</td>',
                     '<td style="', row_style_a, '">', fmt_ppm(pnc_pct), '</td>',
-                    '<td style="', row_style_a, '">Equivalent-normal Cpk from CDF tail probabilities</td>',
+                    '<td style="', row_style_a, '">ISO 22514-4 percentile method: X0.135%, median, X99.865% of the fitted distribution (overall capability)</td>',
                     '</tr>',
                     '<tr>',
                     '<td style="', row_style_b, '">Box-Cox Transform',
@@ -1483,10 +2146,10 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
 
                 cap_df <- data.frame(
                     Variable    = varlab,
-                    Method      = c("Percentile (best fit)", "Box-Cox Transform"),
+                    Method      = c("ISO percentile (best fit)", "Box-Cox Transform"),
                     Distribution= c(best$label, paste0("Box-Cox lambda=", round(bc_lambda_used,2))),
-                    Cp          = c(cp_pct,  bc_cp),
-                    Cpk         = c(cpk_pct, bc_cpk),
+                    Pp          = c(cp_pct,  bc_cp),
+                    Ppk         = c(cpk_pct, bc_cpk),
                     PPM_OOSpec  = c(pnc_pct, bc_ppm),
                     stringsAsFactors = FALSE)
 
@@ -1534,6 +2197,9 @@ da_html_section <- function(dat, varlab, lsl_val=NULL, usl_val=NULL,
             'Best fit: ', best$label, ' &bull; AD p = ',
             if(is.na(best$ad_p)) "N/A" else sprintf("%.4f", best$ad_p),
             ' &bull; AIC = ', sprintf("%.1f", best$aic),
+            '</div><div style="font-size:11px;opacity:0.85;margin-top:5px">',
+            'More in the separate procedure Analyze &gt; Quality Control &gt; Distribution Identification: ',
+            'data checks, parameter intervals, capability by distribution, transformations and a recommendation.',
             '</div></div>')
 
         paste0(
@@ -1589,7 +2255,10 @@ processcapability <- function(
     logopath    = NULL,
     exportlogs  = "NO",
     datadist    = "NO",  dist_alpha   = 0.05,  dist_include3p = "YES",
-    dist_transform = "NO"
+    dist_transform = "NO",
+    unbias      = "YES",
+    distribution = "AUTO", lambda = NULL,
+    dataorg = "UNITS"
 ) {
     setuplocalization("STATS_PROCESS_CAPABILITY")
 
@@ -1607,15 +2276,27 @@ processcapability <- function(
     pit_transform <- function(dat, lsl_v, usl_v) {
         result <- list(z=dat, z_lsl=lsl_v, z_usl=usl_v, best_label="", success=FALSE)
         tryCatch({
-            fits <- da_fit_all(dat, alpha=dist_alpha_val, include_3p=dist_3p)
-            if (length(fits) == 0) return(result)
-            best <- fits[[1]]
+            cd_ <- if (exists("chosen_dist")) chosen_dist else "AUTO"
+            # a spec limit outside the support of a bounded fit (Johnson SB, Beta: their
+            # bounds are estimated, not physical) would be clamped to z = ±7 and inflate
+            # the indices: such fits are not used for the transform (1.2.2)
+            outside <- function(f) f$name %in% c("JohnsonSB", "Beta") && any(vapply(c(lsl_v, usl_v), function(v)
+                is.finite(v) && { pv <- da_pval(f, v); is.finite(pv) && (pv <= 0 || pv >= 1) }, TRUE))
+            if (cd_ %in% names(PC_DIST_MAP)) {          # user-chosen distribution
+                best <- pc_fit_chosen(dat, cd_)
+                if (is.null(best) || outside(best)) return(result)
+            } else {
+                fits <- da_fit_all(dat, alpha=dist_alpha_val, include_3p=dist_3p)
+                fits <- Filter(Negate(outside), fits %||% list())
+                if (length(fits) == 0) return(result)
+                best <- fits[[1]]
+            }
             p    <- pmax(1e-7, pmin(1-1e-7, sapply(dat, function(x) da_pval(best, x))))
             z    <- qnorm(p)
             z_lsl <- if (!is.null(lsl_v) && is.finite(lsl_v))
-                         qnorm(max(1e-7, min(1-1e-7, da_pval(best, lsl_v)))) else lsl_v
+                         qnorm(max(1e-12, min(1-1e-12, da_pval(best, lsl_v)))) else lsl_v
             z_usl <- if (!is.null(usl_v) && is.finite(usl_v))
-                         qnorm(max(1e-7, min(1-1e-7, da_pval(best, usl_v)))) else usl_v
+                         qnorm(max(1e-12, min(1-1e-12, da_pval(best, usl_v)))) else usl_v
             list(z=z, z_lsl=z_lsl, z_usl=z_usl, best_label=best$label, success=TRUE)
         }, error=function(e) result)
     }
@@ -1639,6 +2320,11 @@ processcapability <- function(
     # (capability indices, control limits, sigma routing, charts) from being
     # built on a logically inconsistent or out-of-range specification.
     is_num1 <- function(x) !is.null(x) && length(x) == 1L && is.numeric(x) && is.finite(x)
+
+    if (!is_num1(lsl) && !is_num1(usl))
+        warns$warn(gtxt(paste("At least one specification limit must be provided:",
+                              "give LSL and/or USL. Capability indices cannot be computed without one.")),
+                   dostop = TRUE)
 
     if (is_num1(lsl) && is_num1(usl) && usl <= lsl)
         warns$warn(gtxtf(paste("Invalid specification limits: USL (%s) must be strictly",
@@ -1755,7 +2441,11 @@ processcapability <- function(
             as.character(sigma)))
         sigma_mult <- 6.0
     }
-    sigma_half   <- 3.0                    # standard divisor: always 3 for CPL/CPU/PPL/PPU
+    # SIGMA = K in "K x sigma tolerance": Cp/Pp = (USL-LSL)/(K*s), Cpl/Cpu/Cpk = .../((K/2)*s).
+    # Previously sigma_half was fixed at 3 and Cp/Pp at 6*s, so SIGMA was shown in
+    # captions but had no effect on any index (QA TC-007). Default 6 is unchanged.
+    sigma_half   <- sigma_mult / 2
+    use_unbias   <- !identical(toupper(trimws(as.character(unlist(unbias))[1])), "NO")
     conf         <- suppressWarnings(as.numeric(confidence))
     if (is.null(conf) || !is.finite(conf) || conf <= 0 || conf >= 1) {
         warns$warn(gtxtf(
@@ -1776,6 +2466,7 @@ processcapability <- function(
                   as.numeric(target) else NULL
 
     has_specs <- !is.null(lsl) || !is.null(usl)
+    has_specs_all <- has_specs   # per-variable has_specs is reset from this each iteration
     # Spec limits are OPTIONAL — analysis continues without them (descriptive + control charts)
     if (!has_specs)
         warns$warn(gtxt(paste(
@@ -1795,6 +2486,57 @@ processcapability <- function(
     }
 
     # ── Open SPSS procedure ───────────────────────────────────────────────────
+    chosen_dist <- toupper(trimws(as.character(unlist(distribution))[1]))
+    if (is.na(chosen_dist) || !nzchar(chosen_dist)) chosen_dist <- "AUTO"
+    chosen_dist <- sub("^DIST_", "", chosen_dist)            # dialog enum values dist_xxx
+    if (!chosen_dist %in% PC_DIST_CHOICES)
+        warns$warn(gtxtf("DISTRIBUTION=%s is not recognized. Valid values: %s.", chosen_dist,
+                         paste(PC_DIST_CHOICES, collapse = ", ")), dostop = TRUE)
+    bc_lambda_user <- if (!is.null(lambda) && length(lambda) && is.finite(suppressWarnings(as.numeric(lambda[[1]]))))
+                          as.numeric(lambda[[1]]) else NULL
+    if (!is.null(bc_lambda_user) && (bc_lambda_user < -5 || bc_lambda_user > 5))
+        warns$warn(gtxtf("LAMBDA (%s) must be between -5 and 5.", format(bc_lambda_user)), dostop = TRUE)
+    if (!is.null(bc_lambda_user) && chosen_dist != "BOXCOX")
+        warns$warn(gtxt("LAMBDA applies only to DISTRIBUTION=BOXCOX and was ignored."), dostop = FALSE)
+    if (do_transform && chosen_dist != "AUTO") {
+        warns$warn(gtxtf(paste("DISTTRANSFORM was ignored: with DISTRIBUTION=%s every table and chart already",
+                               "uses the chosen distribution."), chosen_dist), dostop = FALSE)
+        do_transform <- FALSE
+    }
+    if (run_datadist)
+        warns$warn(gtxt(paste("The Distribution Advisor (DATADIST=YES) is now a separate procedure with more output:",
+                              "Analyze > Quality Control > Distribution Identification (STATS DISTRIBUTION IDENTIFICATION).",
+                              "DATADIST still works here; for the full analysis use Distribution Identification.")), dostop = FALSE)
+
+    # DATAORG=SUBGROUPS: each case is one subgroup and the VARIABLE list holds
+    # its measurements (e.g. C1..C5). Default UNITS = one measurement per case.
+    dataorg_val <- toupper(trimws(as.character(unlist(dataorg))[1]))
+    if (is.na(dataorg_val) || !nzchar(dataorg_val)) dataorg_val <- "UNITS"
+    if (!dataorg_val %in% c("UNITS", "SUBGROUPS"))
+        warns$warn(gtxtf("DATAORG=%s is not recognized. Use UNITS or SUBGROUPS.", dataorg_val), dostop = TRUE)
+    subgroup_rows <- dataorg_val == "SUBGROUPS" && !generate_data
+    if (subgroup_rows) {
+        sg_vars <- as.character(unlist(variable)); sg_vars <- sg_vars[nchar(trimws(sg_vars)) > 0]
+        if (length(sg_vars) < 2)
+            warns$warn(gtxt(paste("DATAORG=SUBGROUPS needs at least 2 variables in VARIABLE:",
+                                  "one per measurement in the subgroup (for example C1 C2 C3 C4 C5).")), dostop = TRUE)
+        if (!is.null(groupvar) && nzchar(trimws(as.character(groupvar))) &&
+            toupper(as.character(groupvar)) %in% toupper(sg_vars))
+            warns$warn(gtxtf("GROUPVAR '%s' is also in the VARIABLE list. With DATAORG=SUBGROUPS, GROUPVAR only labels the subgroups.",
+                             as.character(groupvar)), dostop = TRUE)
+    }
+
+    # Data opened with GET DATA /TYPE=TXT (or pending transformations) is not
+    # read until a data pass runs; without it the first run sees 0 cases.
+    if (!generate_data)
+        tryCatch(spsspkg.Submit("EXECUTE."), error = function(e) invisible(NULL))
+
+    # after every fatal input check, so it only appears when the analysis runs
+    if (to_bool(cpm) && is.null(target))
+        warns$warn(gtxt(paste("Target value required for Cpm: no TARGET was given, so Cpm",
+                              "(Taguchi index) was not computed. All other indices are unaffected.")),
+                   dostop = FALSE)
+
     StartProcedure(procname, omsid)
 
     tryCatch({
@@ -1848,14 +2590,71 @@ processcapability <- function(
             if (is.null(raw_all) || nrow(raw_all) == 0)
                 warns$warn(gtxt("Dataset has no valid data."), dostop = TRUE)
 
+            if (subgroup_rows) {
+                # ── Each case is a subgroup: VARIABLE columns are its measurements ──
+                sg_cols <- var_list
+                miss_c  <- setdiff(sg_cols, names(raw_all))
+                if (length(miss_c))
+                    warns$warn(gtxtf("Variable(s) not found in dataset: %s.", paste(miss_c, collapse=", ")), dostop = TRUE)
+                k_sg <- length(sg_cols)
+                M <- matrix(vapply(sg_cols, function(cn) suppressWarnings(as.numeric(as.character(raw_all[[cn]]))),
+                                   numeric(nrow(raw_all))), nrow = nrow(raw_all))
+                sg_lab <- if (has_grp && groupvar %in% names(raw_all)) as.character(raw_all[[groupvar]])
+                          else as.character(seq_len(nrow(raw_all)))
+                bad_lab <- is.na(sg_lab) | !nzchar(trimws(sg_lab))
+                if (any(bad_lab)) sg_lab[bad_lab] <- paste0("case ", which(bad_lab))
+                keep_r <- rowSums(!is.na(M)) > 0
+                n_skip <- sum(!keep_r)
+                if (any(duplicated(sg_lab[keep_r])))
+                    warns$warn(gtxtf(paste("Some values of '%s' occur on more than one case; cases with the same",
+                                           "value are combined into one subgroup."), as.character(groupvar)))
+                Mk   <- M[keep_r, , drop = FALSE]
+                vals <- as.vector(t(Mk))                         # row by row: subgroup 1, subgroup 2, ...
+                grpv <- rep(sg_lab[keep_r], each = k_sg)
+                okv  <- !is.na(vals)
+                if (sum(okv) < 2)
+                    warns$warn(gtxt("Fewer than 2 valid measurements in the subgroup variables."), dostop = TRUE)
+                sg_key <- if (k_sg <= 5) paste(sg_cols, collapse = ", ")
+                          else sprintf("%s ... %s (%d columns)", sg_cols[1], sg_cols[k_sg], k_sg)
+                all_data[[sg_key]]   <- vals[okv]
+                all_groups[[sg_key]] <- grpv[okv]
+                sizes <- rowSums(!is.na(Mk))
+                lab_src <- if (has_grp) as.character(groupvar) else gtxt("case number")
+                col_means <- vapply(seq_len(k_sg), function(j) mean(Mk[, j], na.rm = TRUE), numeric(1))
+                tryCatch(spsspivottable.Display(
+                    data.frame(
+                        Item  = c(gtxt("Data organization"), gtxt("Measurement variables"), gtxt("Subgroups"),
+                                  gtxt("Subgroup labels from"), gtxt("Subgroup size"), gtxt("Measurements used"),
+                                  if (n_skip > 0) gtxt("Cases skipped (no measurements)"),
+                                  paste0(gtxt("Mean of "), sg_cols)),
+                        Value = c(gtxt("Each case is one subgroup (DATAORG=SUBGROUPS)"), paste(sg_cols, collapse = ", "),
+                                  as.character(nrow(Mk)), lab_src,
+                                  if (min(sizes) == max(sizes)) as.character(max(sizes))
+                                  else sprintf("%d to %d (mean %.2f)", min(sizes), max(sizes), mean(sizes)),
+                                  as.character(sum(okv)),
+                                  if (n_skip > 0) as.character(n_skip),
+                                  sprintf("%.6g", col_means)),
+                        stringsAsFactors = FALSE),
+                    title   = gtxtf("Subgroup Data Structure — %s", sg_key),
+                    caption = gtxt(paste("All subgroup variables are analysed together as one process.",
+                                         "The column means help spot a systematic difference between measurement positions."))),
+                    error = function(e) invisible(NULL))
+                if (!has_grp) { groupvar <- gtxt("Subgroup"); has_grp <- TRUE }
+                var_list <- character(0)                      # skip the per-variable loop below
+            }
+
             for (v in var_list) {
                 if (!v %in% names(raw_all)) {
                     warns$warn(gtxtf("Variable '%s' not found in dataset — skipped.", v))
                     next
                 }
-                valid_mask <- !is.na(raw_all[[v]])
-                dat <- suppressWarnings(as.numeric(as.character(raw_all[[v]][valid_mask])))
-                dat <- dat[!is.na(dat)]
+                # Coerce first, then build the mask, so values that fail numeric
+                # conversion are dropped from BOTH the data and the subgroup labels
+                # (previously they were dropped from the data only, shifting every
+                # later row into the wrong subgroup).
+                num_all    <- suppressWarnings(as.numeric(as.character(raw_all[[v]])))
+                valid_mask <- !is.na(num_all)
+                dat <- num_all[valid_mask]
 
                 if (length(dat) < 2) {
                     warns$warn(gtxtf("Variable '%s' has fewer than 2 valid values — skipped.", v))
@@ -1883,11 +2682,20 @@ processcapability <- function(
         # ════════════════════════════════════════════════════════════════════
 
         results <- list()
+        # DISTTRANSFORM rewrites lsl/usl on the z scale inside the loop: every
+        # variable starts again from the user's limits (1.2.2)
+        lsl_in <- lsl; usl_in <- usl
 
         for (v in var_list) {
+            lsl <- lsl_in; usl <- usl_in
+            has_specs <- has_specs_all
             data   <- all_data[[v]]
             groups <- all_groups[[v]]
             n      <- length(data)
+            if (n < 30)
+                warns$warn(gtxtf(paste0("Variable '%s': only %d observations (fewer than 30) - capability ",
+                                        "indices and their confidence intervals are unreliable; interpret with caution."),
+                                 if (v == "__GENERATED__") "Generated Data" else v, n))
             varlab <- if (v == "__GENERATED__") "Generated Data" else {
                 lbl <- tryCatch({
                     nms <- spssdictionary.GetVariableNames()
@@ -1953,6 +2761,8 @@ processcapability <- function(
             # ── Descriptive stats ─────────────────────────────────────────
             xbar    <- mean(data)
             s_total <- sd(data)              # overall / total SD
+            # capability overall sigma: s / c4(n) when unbiasing (Minitab default)
+            s_ov    <- if (use_unbias && n >= 2 && is.finite(s_total)) s_total / c4_const(n) else s_total
             xmin    <- min(data)
             xmax    <- max(data)
             xmed    <- median(data)
@@ -1988,7 +2798,7 @@ processcapability <- function(
                     transform_label <- paste0(" [Transform: ", pit$best_label, "]")
                 } else {
                     warns$warn(gtxtf(
-                        "Transform to fit failed for '%s' — using original data.",
+                        "Transform to fit failed for '%s' (no suitable distribution, or a spec limit lies outside the range of a bounded fit) — using original data.",
                         varlab))
                 }
             }
@@ -2000,6 +2810,7 @@ processcapability <- function(
             if (transform_ok) {
                 xbar    <- mean(data)
                 s_total <- sd(data)
+                s_ov    <- if (use_unbias && n >= 2 && is.finite(s_total)) s_total / c4_const(n) else s_total
                 xmin    <- min(data)
                 xmax    <- max(data)
                 xmed    <- median(data)
@@ -2015,7 +2826,7 @@ processcapability <- function(
             if (sm == "MRBAR") {
                 s_within <- compute_mrbar_sd(data)
                 if (!is.finite(s_within) || s_within <= 0) {
-                    s_within  <- s_total
+                    s_within  <- s_ov
                     sm_actual <- "OVERALL"
                     sm_note   <- "MRbar/d2(2) undefined (n<2 or constant data) — overall SD used instead"
                     warns$warn(gtxtf("'%s': MRbar/d2(2) could not be computed — falling back to overall SD for Cp/Cpk.", varlab))
@@ -2024,7 +2835,7 @@ processcapability <- function(
                 if (has_groups) {
                     s_within <- compute_rbar_sd(data, groups)
                     if (!is.finite(s_within) || s_within <= 0) {
-                        s_within  <- compute_within_sd(data, groups)
+                        s_within  <- compute_within_sd(data, groups, unbias = use_unbias)
                         sm_actual <- "POOLED"
                         sm_note   <- "Rbar/d2 could not be computed (all subgroups have n=1 or constant ranges) — pooled SD used instead"
                         warns$warn(gtxtf("'%s': Rbar/d2 undefined — falling back to pooled within-SD.", varlab))
@@ -2034,7 +2845,7 @@ processcapability <- function(
                     sm_actual <- "MRBAR"
                     sm_note   <- "Rbar/d2 is undefined without a groupvar — routed to MRbar/d2(2) (standard individuals estimator)"
                     if (!is.finite(s_within) || s_within <= 0) {
-                        s_within  <- s_total
+                        s_within  <- s_ov
                         sm_actual <- "OVERALL"
                         sm_note   <- "Rbar/d2 undefined (no groupvar) and MRbar/d2(2) also undefined — overall SD used instead"
                         warns$warn(gtxtf("'%s': Rbar/d2 and MRbar/d2(2) both undefined — falling back to overall SD.", varlab))
@@ -2044,7 +2855,7 @@ processcapability <- function(
                 if (has_groups) {
                     s_within <- compute_sbar_sd(data, groups)
                     if (!is.finite(s_within) || s_within <= 0) {
-                        s_within  <- compute_within_sd(data, groups)
+                        s_within  <- compute_within_sd(data, groups, unbias = use_unbias)
                         sm_actual <- "POOLED"
                         sm_note   <- "Sbar/c4 could not be computed (all subgroups have n=1 or constant SDs) — pooled SD used instead"
                         warns$warn(gtxtf("'%s': Sbar/c4 undefined — falling back to pooled within-SD.", varlab))
@@ -2054,7 +2865,7 @@ processcapability <- function(
                     sm_actual <- "MRBAR"
                     sm_note   <- "Sbar/c4 is undefined without a groupvar — routed to MRbar/d2(2) (standard individuals estimator)"
                     if (!is.finite(s_within) || s_within <= 0) {
-                        s_within  <- s_total
+                        s_within  <- s_ov
                         sm_actual <- "OVERALL"
                         sm_note   <- "Sbar/c4 undefined (no groupvar) and MRbar/d2(2) also undefined — overall SD used instead"
                         warns$warn(gtxtf("'%s': Sbar/c4 and MRbar/d2(2) both undefined — falling back to overall SD.", varlab))
@@ -2062,15 +2873,21 @@ processcapability <- function(
                 }
             } else {  # POOLED (default)
                 if (has_groups) {
-                    s_within <- compute_within_sd(data, groups)
+                    s_within <- compute_within_sd(data, groups, unbias = use_unbias)
                     # compute_within_sd returns sd(data) when all subgroups have n=1 (df_sum=0)
                     # — detect this case and warn so user knows pooled within-SD is actually overall
                     all_singleton <- all(table(groups[!is.na(groups)]) == 1)
                     if (all_singleton) {
-                        sm_actual <- "OVERALL"
-                        sm_note   <- "All subgroups have n=1 — pooled within-SD is undefined; overall SD used for Cp/Cpk"
-                        warns$warn(gtxtf(paste0("'%s': All subgroup sizes are 1 — pooled within-SD cannot be computed. ",
-                                                "Consider using MRBAR sigma method for individual data."), varlab))
+                        # subgroups of size 1 are individual data: MRbar/d2(2), as without
+                        # a groupvar (AIAG/Minitab), not the overall SD (1.2.2)
+                        s_within  <- compute_mrbar_sd(data)
+                        sm_actual <- "MRBAR"
+                        sm_note   <- "All subgroups have n=1 (individual data): pooled within-SD is undefined; MRbar/d2(2) applied for Cp/Cpk"
+                        if (!is.finite(s_within) || s_within <= 0) {
+                            s_within <- s_ov; sm_actual <- "OVERALL"
+                            sm_note  <- "All subgroups have n=1 and MRbar/d2(2) is undefined — overall SD used for Cp/Cpk"
+                        }
+                        warns$warn(gtxtf("'%s': All subgroup sizes are 1 — pooled within-SD cannot be computed; MRbar/d2(2) is used for Cp/Cpk.", varlab))
                     }
                 } else {
                     # Individual data: pooled SD requires subgroups (undefined without them).
@@ -2078,9 +2895,10 @@ processcapability <- function(
                     # individual data — this is what makes Cpk differ from Ppk on ungrouped data.
                     s_within  <- compute_mrbar_sd(data)
                     sm_actual <- "MRBAR"
-                    sm_note   <- "No groupvar: pooled SD undefined for individual data — MRbar/d2(2) applied for Cp/Cpk (AIAG/Minitab standard). Pp/Ppk use overall SD."
+                    sm_note   <- paste0(if (!is.null(groups)) "GROUPVAR has a single value (no subgroups)" else "No groupvar",
+                                        ": pooled SD undefined for individual data — MRbar/d2(2) applied for Cp/Cpk (AIAG/Minitab standard). Pp/Ppk use overall SD.")
                     if (!is.finite(s_within) || s_within <= 0) {
-                        s_within  <- s_total
+                        s_within  <- s_ov
                         sm_actual <- "OVERALL"
                         sm_note   <- "No groupvar and MRbar/d2(2) also undefined — overall SD used for Cp/Cpk"
                         warns$warn(gtxtf("'%s': MRbar/d2(2) undefined for individual data — falling back to overall SD.", varlab))
@@ -2113,15 +2931,19 @@ processcapability <- function(
             spsspivottable.Display(
                 data.frame(
                     Statistic = c("n", "Mean (x̄)", "Std Dev — Overall (s)",
+                                  if (use_unbias) "Std Dev — Overall for Pp/Ppk (s/c4)",
                                   "Std Dev — Within-Subgroup",
                                   "Std Error (SE)", "Min", "Max", "Range", "Median"),
                     Value = c(n, round(xbar, 6), round(s_total, 6),
+                              if (use_unbias) round(s_ov, 6),
                               round(s_within, 6), round(xse, 6),
                               round(xmin, 6), round(xmax, 6), round(xrange, 6),
                               round(xmed, 6)),
                     stringsAsFactors = FALSE),
                 title   = gtxtf("Descriptive Statistics — %s%s", varlab, transform_label),
-                caption = paste0(gtxtf("Sigma method: %s", sm_display), transform_note))
+                caption = paste0(gtxtf("Sigma method: %s", sm_display),
+                                 if (use_unbias) "  |  unbiasing constants used (UNBIAS=NO to turn off)" else "",
+                                 transform_note))
 
             # ── Normality tests ───────────────────────────────────────────
             ad_stat <- NA_real_; ad_p <- NA_real_
@@ -2231,57 +3053,146 @@ processcapability <- function(
             ppm_below <- NA_real_; ppm_above <- NA_real_; ppm_total <- NA_real_
             pct_out <- 0
 
+            nn_info <- NULL; nnb <- FALSE; basis_lab <- "Normal"; norm_ref <- NULL; chk_rows <- NULL
             # ── Zero-SD guard ─────────────────────────────────────────────────
             # Constant data (all values identical) produces s_total=0 and/or s_within=0,
             # which would give Inf capability indices. Detect and warn; skip index calc.
             if (s_total <= 0 || !is.finite(s_total)) {
-                warns$warn(gtxtf(
+                warns$warn(gtxtf(paste0(
                     "Variable '%s': overall standard deviation is zero (all values identical). ",
-                    "Capability indices cannot be computed.", varlab))
+                    "Capability indices cannot be computed."), varlab))
                 has_specs <- FALSE   # skip index block below
             } else if (!is.finite(s_within) || s_within <= 0) {
-                warns$warn(gtxtf(
+                warns$warn(gtxtf(paste0(
                     "Variable '%s': within-subgroup SD is zero or undefined. ",
-                    "Cp/Cpk will be calculated using overall SD; Pp/Ppk unaffected.", varlab))
-                s_within <- s_total
+                    "Cp/Cpk will be calculated using overall SD; Pp/Ppk unaffected."), varlab))
+                s_within <- s_ov
             }
 
             if (has_specs) {
                 if (!is.null(lsl) && !is.null(usl)) {
-                    cp      <- (usl - lsl) / (6.0 * s_within)
+                    cp      <- (usl - lsl) / (sigma_mult * s_within)
                     cpl     <- (xbar - lsl) / (sigma_half * s_within)
                     cpu     <- (usl - xbar) / (sigma_half * s_within)
                     cpk     <- min(cpl, cpu)
-                    pp      <- (usl - lsl) / (6.0 * s_total)
-                    ppl     <- (xbar - lsl) / (sigma_half * s_total)
-                    ppu     <- (usl - xbar) / (sigma_half * s_total)
+                    pp      <- (usl - lsl) / (sigma_mult * s_ov)
+                    ppl     <- (xbar - lsl) / (sigma_half * s_ov)
+                    ppu     <- (usl - xbar) / (sigma_half * s_ov)
                     ppk     <- min(ppl, ppu)
-                    if (do_cpm && !is.null(target))
-                        # Cpm (Taguchi / Chan et al. 1988 / ISO 22514):
-                        # denominator is ALWAYS 6*sigma_T regardless of sigma_mult chosen.
-                        # sigma_T = sqrt(s^2 + (xbar-target)^2)
-                        cpm_val <- (usl - lsl) /
-                                   (6.0 * sqrt(s_total^2 + (xbar - target)^2))
                     n_below   <- sum(data < lsl); n_above <- sum(data > usl)
                 } else if (!is.null(lsl)) {
                     cpl <- (xbar - lsl) / (sigma_half * s_within)
                     cpk <- cpl
-                    ppl <- (xbar - lsl) / (sigma_half * s_total); ppk <- ppl
+                    ppl <- (xbar - lsl) / (sigma_half * s_ov); ppk <- ppl
                     n_below <- sum(data < lsl)
                 } else {
                     cpu <- (usl - xbar) / (sigma_half * s_within)
                     cpk <- cpu
-                    ppu <- (usl - xbar) / (sigma_half * s_total); ppk <- ppu
+                    ppu <- (usl - xbar) / (sigma_half * s_ov); ppk <- ppu
                     n_above <- sum(data > usl)
                 }
 
                 pct_out <- 100 * (n_below + n_above) / n
 
-                if (do_ppm) {
-                    if (!is.null(lsl)) ppm_below <- pnorm((lsl - xbar) / s_total) * 1e6
-                    if (!is.null(usl)) ppm_above <- (1 - pnorm((usl - xbar) / s_total)) * 1e6
+                # Cpm (Taguchi): tau^2 = sum((x - T)^2) / (n - 1);
+                # Cpm = min(T - LSL, USL - T) / ((K/2) * tau)  [= (USL-LSL)/(K*tau) when T is
+                # the midpoint]; one-sided specs use the available side. Uses the SIGMA
+                # multiplier K like every other index. Not computed when T is outside the specs.
+                if (do_cpm && transform_ok && !is.null(target))
+                    warns$warn(gtxtf("'%s': Cpm is not computed with DISTTRANSFORM (the target is on the original scale, the indices on the z scale).", varlab))
+                if (do_cpm && !transform_ok && !is.null(target) &&
+                    (is.null(lsl) || target >= lsl) && (is.null(usl) || target <= usl)) {
+                    tau <- sqrt(sum((data - target)^2) / (n - 1))
+                    d_t <- min(c(if (!is.null(lsl)) target - lsl, if (!is.null(usl)) usl - target))
+                    if (is.finite(tau) && tau > 0) cpm_val <- d_t / (sigma_half * tau)
+                }
+
+                # expected PPM is always computed (Z-Bench and benchmark sigma need it);
+                # PPM=NO only hides the PPM table (1.2.2)
+                {
+                    if (!is.null(lsl)) ppm_below <- pnorm((lsl - xbar) / s_ov) * 1e6
+                    if (!is.null(usl)) ppm_above <- (1 - pnorm((usl - xbar) / s_ov)) * 1e6
                     ppm_total <- sum(c(ppm_below, ppm_above), na.rm = TRUE)
                 }
+
+                # ── Capability basis: the chosen distribution (1.1.0) ──────────
+                # With DISTRIBUTION=<non-normal>, the fitted distribution's results
+                # (ISO 22514-4 percentile method, expected PPM from the fitted CDF)
+                # replace the normal-theory values in EVERY table and chart: indices,
+                # performance metrics, Z-bench, report card, summary tables, capability
+                # report, overview and Sixpack. The normal-theory values are kept in
+                # norm_ref and shown only as a labelled reference column.
+                if (chosen_dist != "AUTO") {
+                    nn_info <- tryCatch(pc_nonnormal(orig_data, chosen_dist, bc_lambda_user, orig_lsl, orig_usl,
+                                                     sigma_mult, use_unbias, groups, sm_actual, dist_alpha_val),
+                                        error = function(e) list(ok = FALSE, msg = conditionMessage(e)))
+                    if (!isTRUE(nn_info$ok)) {
+                        warns$warn(gtxtf("Variable '%s': DISTRIBUTION=%s could not be used (%s). Its results are based on the normal distribution.",
+                                         varlab, chosen_dist, nn_info$msg %||% "unknown reason"))
+                        nn_info <- NULL
+                    } else if (chosen_dist != "NORMAL") {
+                        ni <- nn_info
+                        norm_ref <- list(cp = cp, cpk = cpk, cpl = cpl, cpu = cpu, pp = pp, ppk = ppk,
+                                         ppl = ppl, ppu = ppu, ppm = c(ppm_below, ppm_above, ppm_total))
+                        nnb <- TRUE; basis_lab <- ni$label
+                        nz <- function(v) if (is.null(v) || !is.finite(v)) NA_real_ else v
+                        pp <- nz(ni$pp); ppl <- nz(ni$ppl); ppu <- nz(ni$ppu); ppk <- nz(ni$ppk)
+                        if (chosen_dist == "BOXCOX") {
+                            cp <- nz(ni$cp); cpl <- nz(ni$cpl); cpu <- nz(ni$cpu); cpk <- nz(ni$cpk)
+                        } else { cp <- NA_real_; cpl <- NA_real_; cpu <- NA_real_; cpk <- NA_real_ }
+                        ppm_below <- if (!is.null(lsl)) ni$exp[1] else NA_real_
+                        ppm_above <- if (!is.null(usl)) ni$exp[2] else NA_real_
+                        ppm_total <- ni$exp[3]
+                    }
+                }
+
+                # ── Misuse guards (1.2.0) ───────────────────────────────────────
+                # (a) normal-theory analysis of data that are not normal, and
+                # (b) a chosen distribution that fits poorly: say so, name the
+                # distributions that do fit, and point to Distribution Identification.
+                tryCatch({
+                    chk_rows <- NULL
+                    syn_di <- sprintf("STATS DISTRIBUTION IDENTIFICATION VARIABLES=%s /SPECS%s%s.", varlab,
+                                      if (!is.null(orig_lsl)) paste0(" LSL=", format(orig_lsl)) else "",
+                                      if (!is.null(orig_usl)) paste0(" USL=", format(orig_usl)) else "")
+                    ad_g <- if (is.finite(ad_p)) ad_p else tryCatch({        # NORMALITY=NO: test anyway
+                        xg <- orig_data[is.finite(orig_data)]
+                        if (length(xg) >= 8 && requireNamespace("nortest", quietly = TRUE)) nortest::ad.test(xg)$p.value
+                        else { a <- da_ad_stat(pnorm(sort(xg), mean(xg), sd(xg))); da_ad_pval(a, length(xg)) } },
+                        error = function(e) NA_real_)
+                    if (!nnb && !transform_ok && is.finite(ad_g) && ad_g < dist_alpha_val) {
+                        ad_p_show <- ad_g
+                        alts <- pc_quick_alternatives(orig_data, dist_alpha_val, exclude = "Normal")
+                        chk_rows <- c(
+                            "Distribution used" = "Normal (standard analysis)",
+                            "Normality" = sprintf("Anderson-Darling p = %s: the data are not normal (p < %.2f).", formatC(ad_p_show, 4, format = "f"), dist_alpha_val),
+                            "Effect" = "Normal-theory Cp, Cpk, Pp, Ppk and especially the expected PPM depend on the tails of the normal curve and can be wrong for these data.",
+                            "Distributions that fit (quick check)" = if (length(alts)) paste(vapply(alts, function(a) sprintf("%s (AD p = %.4f) → DISTRIBUTION=%s", a$label, a$p, a$key), ""), collapse = "; ")
+                                                                     else "None of the 2-parameter distributions fits; 3-parameter, Johnson and Box-Cox options are compared in Distribution Identification.",
+                            "Next step" = paste0("Run ", PC_DISTID_HINT, " to compare all distributions, then choose one under Distribution... (DISTRIBUTION=keyword) and run this analysis again."),
+                            "Syntax" = syn_di)
+                        warns$warn(gtxtf("Variable '%s' is not normal (Anderson-Darling p = %.4f), so the normal-theory indices may be misleading. See the Distribution Check table.", varlab, ad_p_show))
+                    } else if (nnb && is.finite(nn_info$ad_p %||% NA) && nn_info$ad_p < dist_alpha_val) {
+                        alts <- pc_quick_alternatives(orig_data, dist_alpha_val, exclude = nn_info$fit$name %||% "")
+                        chk_rows <- c(
+                            "Distribution used" = basis_lab,
+                            "Fit" = sprintf("Anderson-Darling p = %s: %s fits poorly (p < %.2f).", formatC(nn_info$ad_p, 4, format = "f"), basis_lab, dist_alpha_val),
+                            "Effect" = "Capability results are only as good as the distribution they are based on.",
+                            "Distributions that fit (quick check)" = if (length(alts)) paste(vapply(alts, function(a) sprintf("%s (AD p = %.4f) → DISTRIBUTION=%s", a$label, a$p, a$key), ""), collapse = "; ")
+                                                                     else "None of the 2-parameter distributions fits.",
+                            "Next step" = paste0("Run ", PC_DISTID_HINT, " to compare all distributions and choose a better one."),
+                            "Syntax" = syn_di)
+                    }
+                    if (!is.null(chk_rows))
+                        spsspivottable.Display(data.frame(Item = names(chk_rows), Value = unname(chk_rows), stringsAsFactors = FALSE),
+                            title = gtxtf("Distribution Check — %s", varlab), templateName = "PCDISTCHECK",
+                            caption = "Quick screen with 2-parameter fits. Distribution Identification also fits 3-parameter, Johnson and Box-Cox options, checks the data for mixtures and instability, and recommends a distribution.")
+                    # (c) stability: capability assumes a stable process
+                    st <- pc_stability(orig_data)
+                    if ((is.finite(st$runs) && st$runs < 0.01) || (is.finite(st$shift) && st$shift < 0.01))
+                        warns$warn(gtxtf("Variable '%s' does not look stable in data order (runs test p = %s; first vs second half p = %s). Capability indices assume a stable process: check the control chart first, and analyse stable periods separately (GROUPVAR).",
+                                         varlab, if (is.finite(st$runs)) sprintf("%.4f", st$runs) else "N/A", if (is.finite(st$shift)) sprintf("%.4f", st$shift) else "N/A"))
+                }, error = function(e) NULL)
 
                 # ── Capability indices table ──────────────────────────────
                 idx_rows <- list()
@@ -2300,14 +3211,41 @@ processcapability <- function(
                 add_idx("Cpu (Upper Index)",        cpu,     ppu)
                 add_idx("Cpm (Taguchi — if target)", cpm_val, NA_real_)
 
-                if (length(idx_rows) > 0) {
+                if (nnb) {
+                    # Non-normal basis: the chosen distribution's indices, with the
+                    # normal-theory values beside them for reference only.
+                    f4n <- function(v) if (!is.null(v) && length(v) == 1 && is.finite(v)) formatC(v, 4, format = "f") else "N/A"
+                    is_bc <- identical(chosen_dist, "BOXCOX")
+                    nm_i <- c(if (is_bc) c("Cp  (within, Box-Cox scale)", "Cpk (within, Box-Cox scale)"),
+                              "Pp", "PPL", "PPU", "Ppk")
+                    v_i  <- c(if (is_bc) c(cp, cpk), pp, ppl, ppu, ppk)
+                    r_i  <- c(if (is_bc) c(norm_ref$cp, norm_ref$cpk), norm_ref$pp, norm_ref$ppl, norm_ref$ppu, norm_ref$ppk)
+                    tbl_nn <- data.frame(Index = nm_i, Value = sapply(v_i, f4n),
+                                         Grade = sapply(v_i, function(v) grade_cap(if (is.finite(v)) v else NA_real_)$grade),
+                                         `Normal theory (reference only)` = sapply(r_i, f4n),
+                                         stringsAsFactors = FALSE, check.names = FALSE)
+                    if (!is.na(cpm_val)) tbl_nn <- rbind(tbl_nn, data.frame(Index = "Cpm (Taguchi)", Value = f4n(cpm_val),
+                                         Grade = grade_cap(cpm_val)$grade, `Normal theory (reference only)` = f4n(cpm_val),
+                                         stringsAsFactors = FALSE, check.names = FALSE))
+                    names(tbl_nn)[2] <- basis_lab
+                    spsspivottable.Display(tbl_nn,
+                        title   = gtxtf("Process Capability Indices (%s) — %s", basis_lab, varlab),
+                        caption = paste0(
+                            if (is_bc) "Box-Cox: normal-theory indices on the transformed scale (specification limits transformed the same way); Cp/Cpk use the selected within-sigma method, Pp/Ppk the overall SD."
+                            else paste0("Distribution: ", basis_lab, ". ISO 22514-4 percentile method: ",
+                                        { pu <- formatC(100 * pnorm(sigma_mult / 2), format = "fg", digits = 6); pl <- formatC(100 * pnorm(-sigma_mult / 2), format = "fg", digits = 4)
+                                          sprintf("Pp = (USL−LSL)/(X%s−X%s), Ppk = min((USL−X50)/(X%s−X50), (X50−LSL)/(X50−X%s)) (%g-sigma). ", pu, pl, pu, pl, sigma_mult) },
+                                        "Within (Cp/Cpk) capability is not defined for a fitted non-normal distribution."),
+                            "\nThe last column assumes normal data and is shown for comparison only; base decisions on the ", basis_lab, " column.",
+                            "\nGrade scale:  ≥ 1.67 = Excellent  |  ≥ 1.33 = Capable  |  ≥ 1.00 = Marginal  |  < 1.00 = Not Capable"))
+                } else if (length(idx_rows) > 0) {
                     tbl <- do.call(rbind, idx_rows); row.names(tbl) <- NULL
                     spsspivottable.Display(tbl,
                         title   = gtxtf("Process Capability Indices — %s%s", varlab, transform_label),
                         caption = paste0(
                             gtxtf(
                                 "%g-sigma  |  Within SD=%.4f (Cp/Cpk)  |  Overall SD=%.4f (Pp/Ppk)\nGrade scale (Cpk):  ≥ 1.67 = Excellent  |  ≥ 1.33 = Capable  |  ≥ 1.00 = Marginal  |  < 1.00 = Not Capable",
-                                sigma_mult, s_within, s_total),
+                                sigma_mult, s_within, s_ov),
                             if (transform_ok) paste0(
                                 "\n⚠ Indices on z-score scale via ", pit$best_label,
                                 " PIT transform — spec limits transformed equivalently") else ""))
@@ -2341,6 +3279,13 @@ processcapability <- function(
                         data_pos  <- data_pos + bc_shift
                     }
                     bc_lam  <- boxcox_lambda(data_pos)
+                    bc_ci   <- boxcox_lambda_ci(data_pos, conf)
+                    bc_sugg <- if (any(is.na(bc_ci))) "N/A"
+                               else if (bc_ci[1] <= 1 && bc_ci[2] >= 1) "None needed (λ = 1 is inside the CI)"
+                               else if (bc_ci[1] <= 0 && bc_ci[2] >= 0) "Log transformation (λ = 0 is inside the CI)"
+                               else if (bc_ci[1] <= 0.5 && bc_ci[2] >= 0.5) "Square root (λ = 0.5 is inside the CI)"
+                               else if (bc_ci[1] <= -1 && bc_ci[2] >= -1) "Reciprocal (λ = -1 is inside the CI)"
+                               else sprintf("Power λ = %.2f", bc_lam)
                     data_bc <- bc_transform(data_pos, bc_lam, 0)
 
                     lsl_bc <- if (!is.null(lsl)) bc_transform(lsl + bc_shift, bc_lam, 0) else NULL
@@ -2348,6 +3293,7 @@ processcapability <- function(
 
                     xbar_bc <- mean(data_bc, na.rm = TRUE)
                     s_bc    <- sd(data_bc, na.rm = TRUE)
+                    if (use_unbias && sum(is.finite(data_bc)) >= 2) s_bc <- s_bc / c4_const(sum(is.finite(data_bc)))
 
                     # Re-check normality on the transformed scale (Shapiro-Wilk,
                     # capped at 5000 obs per the standard test's sample limit)
@@ -2358,7 +3304,7 @@ processcapability <- function(
                     }, error = function(e) NA_real_)
 
                     if (!is.null(lsl_bc) && !is.null(usl_bc) && is.finite(lsl_bc) && is.finite(usl_bc)) {
-                        cp_bc  <- (usl_bc - lsl_bc) / (6.0 * s_bc)
+                        cp_bc  <- (usl_bc - lsl_bc) / (sigma_mult * s_bc)
                         cpk_bc <- min((xbar_bc - lsl_bc) / (sigma_half * s_bc),
                                       (usl_bc - xbar_bc) / (sigma_half * s_bc))
                         # Pp/Ppk-equivalent — identical formula on the
@@ -2375,12 +3321,16 @@ processcapability <- function(
 
                     spsspivottable.Display(
                         data.frame(
-                            Item  = c("Box-Cox Lambda (λ)", "Data Shift Applied",
+                            Item  = c("Box-Cox Lambda (λ)",
+                                      sprintf("λ %.0f%% Confidence Interval", conf * 100),
+                                      "Suggested Transformation", "Data Shift Applied",
                                       "Transformed Mean", "Transformed Std Dev",
                                       "Shapiro-Wilk p (transformed)",
                                       "Cp/Pp — equivalent (transformed)",
                                       "Cpk/Ppk — equivalent (transformed)"),
                             Value = c(formatC(bc_lam, 4, format="f"),
+                                      if (any(is.na(bc_ci))) "N/A" else sprintf("[%.2f, %.2f]", bc_ci[1], bc_ci[2]),
+                                      bc_sugg,
                                       if (bc_shift > 0) formatC(bc_shift, 4, format="f") else "None",
                                       formatC(xbar_bc, 4, format="f"),
                                       formatC(s_bc, 4, format="f"),
@@ -2433,23 +3383,41 @@ processcapability <- function(
                                         sprintf("%d (%.4f%%)", n_above, 100*n_above/n))
                 addp("Observed — Total Out of Spec",
                      sprintf("%d (%.4f%%)", n_below+n_above, pct_out))
-                if (!is.na(ppm_total)) {
+                if (do_ppm && !is.na(ppm_total)) {   # PPM=NO hides the expected rows
+                    exl <- if (nnb) paste0(" (", basis_lab, ")") else ""
                     if (!is.null(lsl) && !is.na(ppm_below))
-                        addp("Expected PPM — Below LSL", formatC(ppm_below, 2, format="f"))
+                        addp(paste0("Expected PPM", exl, " — Below LSL"), formatC(ppm_below, 2, format="f"))
                     if (!is.null(usl) && !is.na(ppm_above))
-                        addp("Expected PPM — Above USL", formatC(ppm_above, 2, format="f"))
-                    addp("Expected PPM — Total",         formatC(ppm_total, 2, format="f"))
+                        addp(paste0("Expected PPM", exl, " — Above USL"), formatC(ppm_above, 2, format="f"))
+                    addp(paste0("Expected PPM", exl, " — Total"),         formatC(ppm_total, 2, format="f"))
                     if (do_dpmo)  addp("Expected DPMO  (= PPM when DPO=1)",
                                        formatC(ppm_total, 2, format="f"))
                     if (do_yield) addp("Expected Yield",
                                        sprintf("%.6f%%", 100*(1 - ppm_total/1e6)))
+                    if (nnb) {
+                        wi_nn <- pc_ppm(list(data = data, nnb = TRUE, nn_info = nn_info), lsl, usl)$wi
+                        if (is.finite(wi_nn[3])) {   # Box-Cox only: within on the transformed scale
+                            if (!is.null(lsl)) addp("Expected PPM (Within, Box-Cox) — Below LSL", formatC(wi_nn[1], 2, format="f"))
+                            if (!is.null(usl)) addp("Expected PPM (Within, Box-Cox) — Above USL", formatC(wi_nn[2], 2, format="f"))
+                            addp("Expected PPM (Within, Box-Cox) — Total", formatC(wi_nn[3], 2, format="f"))
+                        }
+                    } else if (is.finite(s_within) && s_within > 0) {
+                        pw_b <- if (!is.null(lsl)) pnorm((lsl - xbar) / s_within) * 1e6 else NA_real_
+                        pw_a <- if (!is.null(usl)) (1 - pnorm((usl - xbar) / s_within)) * 1e6 else NA_real_
+                        pw_t <- sum(c(pw_b, pw_a), na.rm = TRUE)
+                        if (!is.null(lsl)) addp("Expected PPM (Within) — Below LSL", formatC(pw_b, 2, format="f"))
+                        if (!is.null(usl)) addp("Expected PPM (Within) — Above USL", formatC(pw_a, 2, format="f"))
+                        addp("Expected PPM (Within) — Total", formatC(pw_t, 2, format="f"))
+                        if (do_yield) addp("Expected Yield (Within)", sprintf("%.6f%%", 100*(1 - pw_t/1e6)))
+                    }
                 }
                 spsspivottable.Display(
                     data.frame(Metric=perf_nm, Value=perf_vl,
                                stringsAsFactors=FALSE, row.names=NULL),
                     title   = gtxtf("Performance Metrics — %s%s", varlab, transform_label),
                     caption = paste0(
-                        "Observed: actual counts  |  Expected: from fitted normal distribution",
+                        if (nnb) paste0("Observed: actual counts  |  Expected: from the fitted ", basis_lab, " distribution")
+                        else "Observed: actual counts  |  Expected: from fitted normal distribution (overall SD; rows marked Within use the within-subgroup SD)",
                         if (transform_ok) "\n⚠ Expected PPM/yield computed on z-score scale" else ""))
             }
 
@@ -2466,11 +3434,24 @@ processcapability <- function(
                             else if (z_bench >= 3) "Average      (≥ 3σ)"
                             else                    "Below Average  (< 3σ)"
                     spsspivottable.Display(
-                        data.frame(Metric = c("Z-Bench — Overall (Long-Term)", "Sigma Level — Overall"),
-                                   Value  = c(formatC(z_bench, 4, format="f"), qual),
+                        data.frame(Metric = c("Z-Bench — Overall (Long-Term)", "Sigma Level — Overall",
+                                              "Z-Bench — Within (Short-Term)"),
+                                   Value  = c(formatC(z_bench, 4, format="f"), qual, {
+                                       zw <- NA_real_
+                                       if (nnb) {
+                                           pw <- pc_ppm(list(data = data, nnb = TRUE, nn_info = nn_info), lsl, usl)$wi[3]
+                                           if (is.finite(pw) && pw > 0 && pw < 1e6) zw <- -qnorm(pw / 1e6)
+                                       } else if (is.finite(s_within) && s_within > 0) {
+                                           pw <- (if (!is.null(lsl)) pnorm((lsl - xbar) / s_within) else 0) +
+                                                 (if (!is.null(usl)) 1 - pnorm((usl - xbar) / s_within) else 0)
+                                           if (pw > 0 && pw < 1) zw <- -qnorm(pw)
+                                       }
+                                       if (is.finite(zw)) formatC(zw, 4, format="f") else "N/A" }),
                                    stringsAsFactors = FALSE),
-                        title   = gtxtf("Z-Bench / Sigma Level — %s", varlab),
-                        caption = "Overall-SD basis (Pp/Ppk)")
+                        title   = gtxtf("Z-Bench / Sigma Level%s — %s", if (nnb) paste0(" (", basis_lab, ")") else "", varlab),
+                        caption = if (nnb) paste0("Z-Bench = −Φ⁻¹(expected PPM / 10⁶), expected PPM from the fitted ", basis_lab,
+                                                  " distribution", if (identical(chosen_dist, "BOXCOX")) "; short-term uses the within SD on the Box-Cox scale" else "; short-term (within) is not defined for this distribution")
+                                  else "Long-term: overall SD (Pp/Ppk basis)  |  Short-term: within-subgroup SD (Cp/Cpk basis)")
                 }
 
                 if (do_benchmark) {
@@ -2509,8 +3490,8 @@ processcapability <- function(
                                 sprintf("%.6f%%", yield_lt),
                                 sprintf("%.6f%%", yield_st)),
                             stringsAsFactors = FALSE),
-                        title   = gtxtf("Benchmark Sigma — %s", varlab),
-                        caption = "Overall basis; ST = LT + 1.5σ")
+                        title   = gtxtf("Benchmark Sigma%s — %s", if (nnb) paste0(" (", basis_lab, ")") else "", varlab),
+                        caption = if (nnb) paste0("Overall basis, expected PPM from the fitted ", basis_lab, " distribution; ST = LT + 1.5σ") else "Overall basis; ST = LT + 1.5σ")
                 }
             }
 
@@ -2563,9 +3544,11 @@ processcapability <- function(
 
             # ── Percentiles ───────────────────────────────────────────────
             if (do_percentiles) {
-                probs <- c(0.0027,0.01,0.05,0.10,0.25,0.50,0.75,0.90,0.95,0.99,0.9973)
-                labs  <- c("P0.27% (−3σ)","P1%","P5%","P10%","P25% (Q1)","P50% (Median)",
-                           "P75% (Q3)","P90%","P95%","P99%","P99.73% (+3σ)")
+                # -3 sigma / +3 sigma are the 0.135% and 99.865% points (0.27% is the
+                # two tails combined; the old labels/probabilities were wrong)
+                probs <- c(0.00135,0.01,0.05,0.10,0.25,0.50,0.75,0.90,0.95,0.99,0.99865)
+                labs  <- c("P0.135% (−3σ)","P1%","P5%","P10%","P25% (Q1)","P50% (Median)",
+                           "P75% (Q3)","P90%","P95%","P99%","P99.865% (+3σ)")
                 spsspivottable.Display(
                     data.frame(Percentile=labs, Value=round(quantile(data,probs=probs),6),
                                stringsAsFactors=FALSE, row.names=NULL),
@@ -2605,11 +3588,30 @@ processcapability <- function(
 
             # ── Grubbs outlier test ───────────────────────────────────────
             if (do_outliers && n >= 3 && is.finite(s_total) && s_total > 0) {
-                G       <- max(abs(data - xbar)) / s_total
+                # Grubbs / generalized ESD assume normal data. When the bulk of the data
+                # is significantly skewed (medcouple test: MC / sqrt(1.25/n), robust to a
+                # few outliers), test on the Box-Cox scale so the natural long tail of a
+                # skewed process is not reported as outliers. Normal data: unchanged.
+                ot_x <- data; ot_note <- ""
+                if (n >= 10) tryCatch({
+                    mc_v <- medcouple(data)
+                    if (is.finite(mc_v) && abs(mc_v) / sqrt(1.25 / n) > qnorm(0.975)) {
+                        ot_sh  <- if (min(data) <= 0) abs(min(data)) + 0.001 else 0
+                        ot_lam <- boxcox_lambda(data + ot_sh)
+                        ot_t   <- bc_transform(data + ot_sh, ot_lam, 0)
+                        if (all(is.finite(ot_t)) && sd(ot_t) > 0) {
+                            ot_x <- ot_t
+                            ot_note <- sprintf(paste0("\nData are significantly skewed (medcouple = %.3f): tested on the Box-Cox scale ",
+                                                      "(λ = %.2f) so the natural tail is not flagged; values shown on the original scale"),
+                                               mc_v, ot_lam)
+                        }
+                    }
+                }, error = function(e) NULL)
+                G       <- max(abs(ot_x - mean(ot_x))) / sd(ot_x)
                 t_crit  <- qt(1 - 0.05/(2*n), df = n-2)
                 G_crit  <- ((n-1)/sqrt(n)) * sqrt(t_crit^2 / (n-2+t_crit^2))
                 det     <- G > G_crit
-                out_idx <- which.max(abs(data - xbar))
+                out_idx <- which.max(abs(ot_x - mean(ot_x)))
                 spsspivottable.Display(
                     data.frame(
                         Test  = c("Grubbs G Statistic","Critical Value (α=0.05)",
@@ -2620,7 +3622,23 @@ processcapability <- function(
                                   if(det) as.character(out_idx)                else "—"),
                         stringsAsFactors=FALSE),
                     title   = gtxtf("Grubbs Outlier Test — %s", varlab),
-                    caption = "H₀: No outlier  |  α = 0.05  |  Tests single most extreme point")
+                    caption = paste0("H₀: No outlier  |  α = 0.05  |  Tests single most extreme point", ot_note))
+                # Multiple outliers: generalized ESD (a single Grubbs test reports at
+                # most one point and can miss clustered outliers through masking)
+                if (n >= 10) tryCatch({
+                    r_max <- max(1L, min(10L, floor(n / 10)))
+                    go <- gesd_outliers(ot_x, alpha = 0.05, r = r_max)
+                    go <- sort(go)
+                    spsspivottable.Display(
+                        if (length(go)) data.frame(`Observation #` = as.character(go),
+                                                   Value = formatC(data[go], 4, format = "f"),
+                                                   check.names = FALSE, stringsAsFactors = FALSE)
+                        else data.frame(`Observation #` = "—", Value = "No outliers detected",
+                                        check.names = FALSE, stringsAsFactors = FALSE),
+                        title   = gtxtf("Outliers — Generalized ESD Test — %s", varlab),
+                        caption = paste0(gtxtf("Rosner generalized ESD  |  α = 0.05  |  up to %d outliers tested  |  %d detected",
+                                        as.integer(r_max), length(go)), ot_note))
+                }, error = function(e) NULL)
             }
 
             # ── Confidence intervals ──────────────────────────────────────
@@ -2635,26 +3653,86 @@ processcapability <- function(
                 mg   <- t_cv * s_total / sqrt(n)
                 add_ci(sprintf("Process Mean (%.0f%% CI)", conf*100), xbar-mg, xbar+mg)
             }
+            cis <- if ((do_cistd || do_cicpk) && has_specs)
+                       tryCatch(capability_cis(data, groups, sm_actual, use_unbias, s_within,
+                                               lsl, usl, sigma_mult, conf), error = function(e) list())
+                   else list()
             if (do_cistd) {
                 chi_lo <- qchisq((1-conf)/2,     df=n-1)
                 chi_hi <- qchisq(1-(1-conf)/2,   df=n-1)
-                add_ci(sprintf("Std Deviation (%.0f%% CI)", conf*100),
+                add_ci(sprintf("Std Deviation — Overall (%.0f%% CI)", conf*100),
                        sqrt((n-1)*s_total^2/chi_hi), sqrt((n-1)*s_total^2/chi_lo))
+                if (!is.null(cis$sigma_w))
+                    add_ci(sprintf("Std Deviation — Within (%.0f%% CI, exact)", conf*100), cis$sigma_w[1], cis$sigma_w[2])
             }
-            if (do_cicpk && !is.na(cpk)) {
-                se_cpk <- sqrt(1/(9*n) + cpk^2/(2*(n-1)))
-                z_cv   <- qnorm(1-(1-conf)/2)
-                add_ci(sprintf("Cpk (%.0f%% CI, Bissell approx.)", conf*100),
-                       cpk - z_cv*se_cpk, cpk + z_cv*se_cpk)
+            if (do_cicpk && !nnb) {
+                # [[ ]] not $: cis$cp would partially match cis$cpk with one-sided specs
+                if (!is.null(cis[["cp"]]))  add_ci(sprintf("Cp (%.0f%% CI, exact)", conf*100),  cis[["cp"]][1],  cis[["cp"]][2])
+                if (!is.na(cpk) && !is.null(cis$cpk))
+                    add_ci(sprintf("Cpk (%.0f%% CI, generalized pivotal)", conf*100), cis$cpk[1], cis$cpk[2])
+                if (!is.null(cis[["pp"]]))  add_ci(sprintf("Pp (%.0f%% CI, exact)", conf*100),  cis[["pp"]][1],  cis[["pp"]][2])
+                if (!is.na(ppk) && !is.null(cis$ppk))
+                    add_ci(sprintf("Ppk (%.0f%% CI, generalized pivotal)", conf*100), cis$ppk[1], cis$ppk[2])
             }
             if (length(ci_rows) > 0) {
                 ci_tbl <- do.call(rbind, ci_rows); row.names(ci_tbl) <- NULL
                 spsspivottable.Display(ci_tbl,
                     title   = gtxtf("Confidence Intervals — %s", varlab),
-                    caption = gtxtf("%.0f%% confidence  |  n = %d", conf*100, n))
+                    caption = paste0(gtxtf("%.0f%% confidence  |  n = %d", conf*100, n),
+                        if (do_cicpk && nnb) paste0("\nCapability-index intervals are not shown: they assume normal data, and these results use the ", basis_lab, " distribution.") else "",
+                        if (do_cicpk && !nnb) "\nCp and within SD: exact (simulated pivot for the sigma method used)  |  Pp: exact chi-square  |  Cpk/Ppk: generalized pivotal quantity (near-exact; no closed-form exact interval exists)" else ""))
             }
 
             # ── Process Report Card ───────────────────────────────────────
+            # ── Non-normal capability with the user-chosen distribution ──────
+            if (!is.null(nn_info)) {
+                tryCatch({
+                    ni <- nn_info; f4 <- function(v) if (is.null(v) || !is.finite(v)) "N/A" else formatC(v, 4, format = "f")
+                    poor <- is.finite(ni$ad_p %||% NA) && ni$ad_p < dist_alpha_val
+                    if (chosen_dist != "EMPIRICAL") {
+                        spsspivottable.Display(
+                            data.frame(Item = c("Distribution", "Parameters", "Anderson-Darling A²", "AD p-value",
+                                                if (is.finite(ni$aic %||% NA)) "AIC", "Fit assessment"),
+                                       Value = c(ni$label, ni$params, f4(ni$ad),
+                                                 if (is.finite(ni$ad_p %||% NA)) formatC(ni$ad_p, 4, format = "f") else "N/A",
+                                                 if (is.finite(ni$aic %||% NA)) formatC(ni$aic, 2, format = "f"),
+                                                 if (poor) sprintf("POOR FIT (p < %.3g): results for this distribution are not reliable; choose another distribution", dist_alpha_val)
+                                                 else if (is.finite(ni$ad_p %||% NA)) sprintf("Adequate (p ≥ %.3g)", dist_alpha_val) else "Not assessed"),
+                                       stringsAsFactors = FALSE),
+                            title   = gtxtf("Non-Normal Capability — Distribution Fit — %s", varlab),
+                            caption = if (chosen_dist == "BOXCOX") "Anderson-Darling normality test on the Box-Cox transformed data"
+                                      else "Maximum-likelihood fit; Anderson-Darling goodness of fit (D'Agostino-Stephens approximation)")
+                        if (poor) warns$warn(gtxtf("Variable '%s': the %s distribution fits poorly (AD p = %.4f < %.3g). Its capability results are not reliable; see the Distribution Check table, or run Distribution Identification (STATS DISTRIBUTION IDENTIFICATION) to choose a better-fitting distribution.",
+                                                   varlab, ni$label, ni$ad_p, dist_alpha_val))
+                    }
+                    pl <- sprintf("%.3f%%", 100 * pnorm(-sigma_half)); pu <- sprintf("%.3f%%", 100 * pnorm(sigma_half))
+                    rows <- list()
+                    addr <- function(a, b) rows[[length(rows) + 1]] <<- c(a, b)
+                    if (chosen_dist == "BOXCOX") {
+                        addr("Cp  (within, transformed scale)", f4(ni$cp)); addr("Cpk (within, transformed scale)", f4(ni$cpk))
+                    }
+                    addr("Pp", f4(ni$pp)); addr("PPL", f4(ni$ppl)); addr("PPU", f4(ni$ppu)); addr("Ppk", f4(ni$ppk))
+                    addr(paste0("X ", pl, " (lower process limit)"), f4(ni$q[1])); addr("X 50% (median)", f4(ni$q[2]))
+                    addr(paste0("X ", pu, " (upper process limit)"), f4(ni$q[3]))
+                    if (!is.null(orig_lsl)) addr(if (chosen_dist == "EMPIRICAL") "Observed PPM — Below LSL" else "Expected PPM — Below LSL", formatC(ni$exp[1], 2, format = "f"))
+                    if (!is.null(orig_usl)) addr(if (chosen_dist == "EMPIRICAL") "Observed PPM — Above USL" else "Expected PPM — Above USL", formatC(ni$exp[2], 2, format = "f"))
+                    addr(if (chosen_dist == "EMPIRICAL") "Observed PPM — Total" else "Expected PPM — Total", formatC(ni$exp[3], 2, format = "f"))
+                    if (chosen_dist != "EMPIRICAL") addr("Observed PPM — Total", formatC(ni$obs[3], 2, format = "f"))
+                    if (ni$exp[3] > 0 && ni$exp[3] < 1e6) addr("Z-Bench (from expected PPM)", f4(-qnorm(ni$exp[3] / 1e6)))
+                    tb <- do.call(rbind, rows)
+                    spsspivottable.Display(data.frame(Metric = tb[, 1], Value = tb[, 2], stringsAsFactors = FALSE),
+                        title   = gtxtf("Non-Normal Capability (%s) — %s", ni$label, varlab),
+                        caption = paste0(
+                            if (chosen_dist == "BOXCOX") "Normal-theory indices on the Box-Cox scale (specification limits transformed the same way); Cp/Cpk use the selected within-sigma method, Pp/Ppk the overall SD. Percentiles are back-transformed to the original scale."
+                            else if (chosen_dist == "EMPIRICAL") "No distribution assumed: sample percentiles (type 7) in the ISO 22514-4 percentile formulas; PPM is the observed rate."
+                            else "ISO 22514-4 percentile method on the fitted distribution: Pp = (USL−LSL)/(X_up−X_lo), Ppk = min((USL−X50)/(X_up−X50), (X50−LSL)/(X50−X_lo)); expected PPM from the fitted CDF.",
+                            "\nOverall (long-term) capability. Use these results instead of the normal-theory indices when the data are not normal."))
+                    if (chosen_dist == "EMPIRICAL" && ni$n < 1000)
+                        warns$warn(gtxtf("Variable '%s': with %d observations the empirical %s / %s percentiles lie at or near the data extremes, so Pp/Ppk are optimistic. Use a fitted distribution, or at least 1000 observations.",
+                                         varlab, ni$n, pl, pu))
+                }, error = function(e) warns$warn(gtxtf("Non-normal capability output error (%s): %s", varlab, conditionMessage(e))))
+            }
+
             if (do_reportcard) {
                 rc_rows <- list()
                 add_rc  <- function(nm, v) {
@@ -2666,8 +3744,8 @@ processcapability <- function(
                                    Action  = g$action,
                                    stringsAsFactors = FALSE)
                 }
-                add_rc("Cp  (Potential — Within)",  cp)
-                add_rc("Cpk (Actual — Within)",     cpk)
+                if (!nnb || is.finite(cp))  add_rc("Cp  (Potential — Within)",  cp)
+                if (!nnb || is.finite(cpk)) add_rc("Cpk (Actual — Within)",     cpk)
                 add_rc("Pp  (Potential — Overall)", pp)
                 add_rc("Ppk (Actual — Overall)",    ppk)
                 if (!is.na(cpm_val)) add_rc("Cpm (Taguchi)", cpm_val)
@@ -2677,8 +3755,9 @@ processcapability <- function(
                 if (length(rc_rows) > 0) {
                     rc_tbl <- do.call(rbind, rc_rows); row.names(rc_tbl) <- NULL
                     spsspivottable.Display(rc_tbl,
-                        title   = gtxtf("Process Capability Report Card — %s", varlab),
+                        title   = gtxtf("Process Capability Report Card%s — %s", if (nnb) paste0(" (", basis_lab, ")") else "", varlab),
                         caption = paste0("Grading per AIAG convention\n",
+                                         if (nnb) paste0("Indices from the fitted ", basis_lab, if (identical(chosen_dist, "BOXCOX")) " transformation (normal theory on the transformed scale)\n" else " distribution (ISO 22514-4 percentile method)\n") else "",
                                          "Grade scale (Cpk):  ≥ 1.67 = Excellent  |  ≥ 1.33 = Capable  |  ≥ 1.00 = Marginal  |  < 1.00 = Not Capable"))
                 }
             }
@@ -2743,30 +3822,32 @@ processcapability <- function(
                     # Capability indices for this phase.
                     # Within-phase Cp/Cpk: MRbar/d2(2) — AIAG standard for individual data;
                     # falls back to p_s (overall phase SD) if MRbar is undefined (n<2 or constant).
-                    # Pp/Ppk: overall phase SD (p_s) — identical to main-analysis convention.
+                    # Pp/Ppk: overall phase SD (s/c4(n) when unbiasing) — main-analysis convention.
                     p_s_within <- compute_mrbar_sd(p_data)
                     if (!is.finite(p_s_within) || p_s_within <= 0) p_s_within <- p_s
+                    # overall phase SD with the same unbiasing as the main analysis (s/c4(n))
+                    p_s_ov <- if (use_unbias && p_n >= 2) p_s / c4_const(p_n) else p_s
 
                     p_cp <- p_cpk <- p_cpl <- p_cpu <- NA_real_
                     p_pp <- p_ppk <- p_ppl <- p_ppu <- NA_real_
                     if (has_specs && p_s > 0) {
                         if (!is.null(lsl) && !is.null(usl)) {
-                            p_cp  <- (usl - lsl) / (6.0 * p_s_within)
+                            p_cp  <- (usl - lsl) / (sigma_mult * p_s_within)
                             p_cpl <- (p_xbar - lsl) / (sigma_half * p_s_within)
                             p_cpu <- (usl - p_xbar) / (sigma_half * p_s_within)
                             p_cpk <- min(p_cpl, p_cpu)
-                            p_pp  <- (usl - lsl) / (6.0 * p_s)
-                            p_ppl <- (p_xbar - lsl) / (sigma_half * p_s)
-                            p_ppu <- (usl - p_xbar) / (sigma_half * p_s)
+                            p_pp  <- (usl - lsl) / (sigma_mult * p_s_ov)
+                            p_ppl <- (p_xbar - lsl) / (sigma_half * p_s_ov)
+                            p_ppu <- (usl - p_xbar) / (sigma_half * p_s_ov)
                             p_ppk <- min(p_ppl, p_ppu)
                         } else if (!is.null(lsl)) {
                             p_cpl <- (p_xbar - lsl) / (sigma_half * p_s_within)
                             p_cpk <- p_cpl
-                            p_ppl <- (p_xbar - lsl) / (sigma_half * p_s); p_ppk <- p_ppl
+                            p_ppl <- (p_xbar - lsl) / (sigma_half * p_s_ov); p_ppk <- p_ppl
                         } else if (!is.null(usl)) {
                             p_cpu <- (usl - p_xbar) / (sigma_half * p_s_within)
                             p_cpk <- p_cpu
-                            p_ppu <- (usl - p_xbar) / (sigma_half * p_s); p_ppk <- p_ppu
+                            p_ppu <- (usl - p_xbar) / (sigma_half * p_s_ov); p_ppk <- p_ppu
                         }
                     }
 
@@ -2783,7 +3864,12 @@ processcapability <- function(
                 # last qualifying run in sequence order) — not one per level.
                 if (length(phase_list) > 0)
                     phase_list[[length(phase_list)]]$is_final <- TRUE
-                if (length(phase_list) > 1) {
+                if (length(phase_list) > 10) {
+                    # many contiguous runs = GROUPVAR is a subgroup identifier (e.g. 20
+                    # subgroups of 5), not a phase indicator: no per-phase table (1.2.2)
+                    warns$warn(gtxtf("Phase analysis skipped for '%s': '%s' forms %d contiguous runs, so it is treated as a subgroup identifier (see the Xbar chart limits), not as phases. Phase analysis is shown for up to 10 phases.",
+                                     varlab, as.character(groupvar), length(phase_list)))
+                } else if (length(phase_list) > 1) {
                     phase_stats <- phase_list
                 } else {
                     # Tell the user WHY no phase output appears, rather than
@@ -2805,7 +3891,8 @@ processcapability <- function(
                         "than a sequential phase indicator — phase/stage",
                         "charts need each phase to span a real stretch of",
                         "the sequence (e.g., Before/After, Batch 1 then",
-                        "Batch 2)."), varlab, as.character(groupvar)))
+                        "Batch 2). Per-group results are shown in the",
+                        "'By Group' table instead."), varlab, as.character(groupvar)))
                 }
             }
 
@@ -2814,6 +3901,67 @@ processcapability <- function(
             # overall "Process Capability Indices" table above. Cp/Cpk/Pp/Ppk
             # use the identical formulas, evaluated on each phase's own data
             # subset — see the phase_stats computation just above.
+            # Subgroup (Xbar) control-chart limits: the chart that matches a
+            # subgroup-based within-sigma (previously only I-MR was available)
+            xbar_info <- NULL
+            if (has_groups && sm_actual %in% c("POOLED","RBAR","SBAR")) {
+                xbar_info <- tryCatch(xbar_chart_calc(data, groups, s_within, sm_actual), error=function(e) NULL)
+                if (!is.null(xbar_info) && do_controlimr) tryCatch({
+                    xi <- xbar_info; dn <- if (xi$type == "R") "R" else "S"
+                    fmtl <- function(v) if (xi$equal_n) formatC(v[1], 6, format="f")
+                                        else sprintf("%s to %s", formatC(min(v), 6, format="f"), formatC(max(v), 6, format="f"))
+                    spsspivottable.Display(
+                        data.frame(Chart = c("Xbar","Xbar","Xbar", dn, dn, dn),
+                                   Limit = c("Center (grand mean)","UCL","LCL","Center","UCL","LCL"),
+                                   Value = c(formatC(xi$grand, 6, format="f"), fmtl(xi$x_ucl), fmtl(xi$x_lcl),
+                                             fmtl(xi$cl), fmtl(xi$ucl), fmtl(xi$lcl)),
+                                   stringsAsFactors = FALSE),
+                        title   = gtxtf("Xbar-%s Control Limits (%s) — %s", dn, as.character(groupvar), varlab),
+                        caption = paste0(gtxtf("%d subgroups  |  sigma (within) = %.6f  |  Xbar: %d out-of-control  |  %s: %d out-of-control",
+                                               nrow(xi$sg), xi$sigma_w, length(xi$x_ooc), dn, length(xi$d_ooc)),
+                                         if (!xi$equal_n) "\nLimits vary with subgroup size (range shown)" else "",
+                                         if (transform_ok) "\n⚠ Limits computed on z-score scale" else ""))
+                }, error=function(e) NULL)
+            }
+
+            # By Group: when the groups are interleaved (not contiguous phases),
+            # report each group's capability instead of skipping per-group results.
+            group_stats <- NULL
+            if (has_groups && do_controlimr && is.null(phase_stats) && has_specs) tryCatch({
+                lvls_g <- unique(as.character(groups[!is.na(groups)]))
+                if (length(lvls_g) > 10) lvls_g <- character(0)   # subgroup identifier, not groups to compare
+                g_rows <- list()
+                for (lg in lvls_g) {
+                    gdat <- data[!is.na(groups) & as.character(groups) == lg]
+                    if (length(gdat) < 2) next
+                    g_s  <- sd(gdat); g_m <- mean(gdat)
+                    if (!is.finite(g_s) || g_s <= 0) next
+                    g_so <- if (use_unbias) g_s / c4_const(length(gdat)) else g_s   # as the main analysis
+                    g_sw <- compute_mrbar_sd(gdat); if (!is.finite(g_sw) || g_sw <= 0) g_sw <- g_s
+                    idx2 <- function(sdv) {
+                        l <- if (!is.null(lsl)) (g_m - lsl) / (sigma_half * sdv) else NA_real_
+                        u <- if (!is.null(usl)) (usl - g_m) / (sigma_half * sdv) else NA_real_
+                        c(cp = unname(if (!is.null(lsl) && !is.null(usl)) (usl - lsl) / (sigma_mult * sdv) else NA_real_),
+                          cpk = unname(min(c(l, u), na.rm = TRUE))) }
+                    w <- idx2(g_sw); o <- idx2(g_so)
+                    g_rows[[length(g_rows)+1]] <- data.frame(Group = lg, N = length(gdat),
+                        Mean = round(g_m, 4), StdDev = round(g_s, 4),
+                        Cp = if (is.finite(w[["cp"]])) formatC(w[["cp"]], 4, format="f") else "N/A",
+                        Cpk = formatC(w[["cpk"]], 4, format="f"),
+                        Pp = if (is.finite(o[["cp"]])) formatC(o[["cp"]], 4, format="f") else "N/A",
+                        Ppk = formatC(o[["cpk"]], 4, format="f"),
+                        Grade = grade_cap(w[["cpk"]])$grade, stringsAsFactors = FALSE)
+                }
+                if (length(g_rows) > 1) {
+                    group_stats <- do.call(rbind, g_rows); row.names(group_stats) <- NULL
+                    spsspivottable.Display(group_stats,
+                        title   = gtxtf("Process Capability — By Group (%s) — %s%s", as.character(groupvar), varlab,
+                                        paste0(transform_label, if (nnb) " — normal theory" else "")),
+                        caption = paste0(gtxtf("%g-sigma  |  each group analysed separately (its rows in data order)  |  Cp/Cpk: MRbar/d2(2) within the group; Pp/Ppk: group SD%s", sigma_mult, if (use_unbias) " / c4(n)" else ""),
+                                         if (nnb) paste0("\nPer-group indices assume normal data (the ", basis_lab, " fit is for the whole variable); compare groups with them, but use the ", basis_lab, " results for capability.") else ""))
+                }
+            }, error=function(e) NULL)
+
             if (!is.null(phase_stats) && has_specs) {
               tryCatch({
                 ph_rows <- list()
@@ -2835,11 +3983,11 @@ processcapability <- function(
                     ph_tbl <- do.call(rbind, ph_rows); row.names(ph_tbl) <- NULL
                     spsspivottable.Display(ph_tbl,
                         title   = gtxtf("Process Capability — By Phase (%s) — %s%s",
-                                        as.character(groupvar), varlab, transform_label),
+                                        as.character(groupvar), varlab, paste0(transform_label, if (nnb) " — normal theory" else "")),
                         caption = paste0(
                             gtxtf(
-                                "%g-sigma  |  %d phases in sequence order  |  final phase = most recent data",
-                                sigma_mult, length(phase_stats)),
+                                "%g-sigma  |  %d phases in sequence order  |  final phase = most recent data  |  Cp/Cpk: MRbar/d2(2) within the phase; Pp/Ppk: phase SD%s",
+                                sigma_mult, length(phase_stats), if (use_unbias) " / c4(n)" else ""),
                             if (transform_ok) "\n⚠ Phase indices on z-score scale" else ""))
                 }
               }, error = function(e) {
@@ -2854,7 +4002,7 @@ processcapability <- function(
             # ── Store results for multi-var comparison and charts ─────────
             results[[v]] <- list(
                 varlab   = varlab, data  = data, n = n,
-                xbar     = xbar,  s     = s_total, s_within = s_within,
+                xbar     = xbar,  s     = s_ov, s_within = s_within,
                 cp = cp, cpk = cpk, cpl = cpl, cpu = cpu,
                 pp = pp, ppk = ppk, cpl_o = ppl, cpu_o = ppu,
                 cpm = cpm_val, cp_bc = cp_bc, cpk_bc = cpk_bc,
@@ -2862,6 +4010,9 @@ processcapability <- function(
                 pct_out = pct_out, n_below = n_below, n_above = n_above,
                 z_bench = z_bench, groups = groups, imr_data = imr_data,
                 phase_stats = phase_stats,
+                xbar_info = xbar_info, group_stats = group_stats,
+                ci_cpk = if (!nnb && exists("cis") && !is.null(cis$cpk)) cis$cpk else NULL,
+                nn_info = nn_info, nnb = nnb, basis_lab = basis_lab, norm_ref = norm_ref, dist_check = chk_rows,
                 skew = skew_val, kurt = kurt_val,
                 orig_data     = orig_data,
                 orig_lsl      = orig_lsl,
@@ -2869,6 +4020,7 @@ processcapability <- function(
                 did_transform = transform_ok
             )
         } # end per-variable loop
+        lsl <- lsl_in; usl <- usl_in
 
         # ════════════════════════════════════════════════════════════════════
         # 5.3  MULTI-VARIABLE COMPARISON TABLE
@@ -2877,6 +4029,7 @@ processcapability <- function(
             fmt4 <- function(v) if (!is.na(v)) formatC(v, 4, format="f") else "N/A"
             comp <- data.frame(
                 Variable  = sapply(results, `[[`, "varlab"),
+                Distribution = sapply(results, pc_basis_label),
                 N         = sapply(results, `[[`, "n"),
                 Mean      = sapply(results, function(r) round(r$xbar, 4)),
                 StdDev    = sapply(results, function(r) round(r$s, 4)),
@@ -2898,9 +4051,11 @@ processcapability <- function(
 
         # ════════════════════════════════════════════════════════════════════
         # 5.4  CHARTS
-        # All graphics wrapped in spssRGraphics.Submit() — appear in SPSS Viewer
+        # All graphics drawn via pc_draw() — PNG file submitted to the SPSS Viewer
         # ════════════════════════════════════════════════════════════════════
 
+        has_specs <- has_specs_all
+        .pc_adv_done <- new.env()
         if (create_charts && length(results) > 0) {
 
             # Load logo — try PNG then JPEG; warn but continue on failure.
@@ -2971,7 +4126,7 @@ processcapability <- function(
             # Panel 1: Enhanced standard SPC-style capability histogram (ALL indices)
             # ─────────────────────────────────────────────────────────────
             tryCatch({
-                spssRGraphics.Submit({
+                pc_draw({
                     op <- par(mfrow=c(2,3), mar=c(3.2,3.8,2.5,0.8),
                               oma=c(0,0,3,0), cex.lab=0.95, cex.axis=0.85,
                               cex.main=0.95, font.main=2, lwd=1.2)
@@ -2984,21 +4139,26 @@ processcapability <- function(
                         pad  <- diff(xlim) * 0.12; xlim <- xlim + c(-pad, pad)
                         nbr  <- max(5L, min(30L, ceiling(sqrt(n1))))
 
-                        # Base histogram (first variable)
-                        hist(data1, breaks=nbr, freq=FALSE,
+                        # Base histogram (first variable); bin edges on the spec limits
+                        h1_main <- pc_hist(data1, lsl, usl, nbr)
+                        xseq_m  <- seq(xlim[1], xlim[2], length.out=400)
+                        y_top_m <- max(c(h1_main$density, unlist(lapply(results, function(ri)
+                                       pc_curves(ri, xseq_m)[[1]]$y))), na.rm=TRUE)
+                        plot(h1_main, freq=FALSE,
                              col="#AED6F1", border="white",
-                             main="Capability Histogram", xlab="Measurement", ylab="Density",
-                             xlim=xlim)
+                             main=paste0("Capability Histogram", pc_basis_suffix(r1)),
+                             xlab="Measurement", ylab="Density",
+                             xlim=xlim, ylim=c(0, y_top_m * 1.1))
 
-                        # Normal curves for all variables
+                        # Fitted curve for each variable (normal, or the chosen distribution)
                         for (vi in seq_along(results)) {
                             ri   <- results[[vi]]
                             col_i <- VAR_PALETTE[((vi-1) %% length(VAR_PALETTE)) + 1]
-                            xseq <- seq(xlim[1], xlim[2], length.out=400)
-                            lines(xseq, dnorm(xseq, ri$xbar, ri$s),
-                                  col=col_i, lwd=ifelse(multi_var, 2, 2.5))
+                            xseq <- xseq_m
+                            yfit <- if (pc_is_nn(ri)) pc_curves(ri, xseq)[[1]]$y else dnorm(xseq, ri$xbar, ri$s)
+                            lines(xseq, yfit, col=col_i, lwd=ifelse(multi_var, 2, 2.5))
                             if (multi_var && vi > 1)
-                                hist(ri$data, breaks=nbr, freq=FALSE, add=TRUE,
+                                plot(pc_hist(ri$data, lsl, usl, nbr), freq=FALSE, add=TRUE,
                                      col=paste0(col_i, "44"), border="white")
                         }
 
@@ -3011,9 +4171,12 @@ processcapability <- function(
                             sprintf("s    = %.4f",   s1))
                         if (!is.null(lsl)) cap_lines <- c(cap_lines, sprintf("LSL  = %.4f", lsl))
                         if (!is.null(usl)) cap_lines <- c(cap_lines, sprintf("USL  = %.4f", usl))
-                        cap_lines <- c(cap_lines, "--- Within ---",
-                            safe_idx("Cp",  cp1),  safe_idx("Cpl", cpl1),
-                            safe_idx("Cpu", cpu1),  safe_idx("Cpk", cpk1),
+                        if (pc_is_nn(r1)) cap_lines <- c(cap_lines, paste0("Dist = ", pc_basis_label(r1)))
+                        if (!pc_is_nn(r1) || is.finite(cp1 %||% NA))
+                            cap_lines <- c(cap_lines, "--- Within ---",
+                                safe_idx("Cp",  cp1),  safe_idx("Cpl", cpl1),
+                                safe_idx("Cpu", cpu1),  safe_idx("Cpk", cpk1))
+                        cap_lines <- c(cap_lines,
                             "--- Overall ---",
                             safe_idx("Pp",  pp1),   safe_idx("Ppk", ppk1))
                         if (!is.null(cpm1) && length(cpm1)==1 && !is.na(cpm1))
@@ -3064,7 +4227,7 @@ processcapability <- function(
                             legend("topleft",
                                    legend=sapply(results, `[[`, "varlab"),
                                    col=VAR_PALETTE[seq_along(results)],
-                                   pch=19, lty=NA, cex=0.7, bty="n")
+                                   pch=19, cex=0.7, bty="n")
                         else
                             legend("topleft",
                                    legend=c("Sample","Reference Line"),
@@ -3080,21 +4243,23 @@ processcapability <- function(
                         xseq  <- seq(xbar1-span, xbar1+span, length.out=400)
                         xlim4 <- range(c(xseq, lsl, usl), na.rm=TRUE)
 
-                        # Multi-variable: overlay all normal curves
-                        y_max <- 0
-                        for (ri in results) y_max <- max(y_max, dnorm(ri$xbar, ri$xbar, ri$s))
+                        # Multi-variable: overlay all fitted curves (normal or chosen distribution)
+                        xs4   <- seq(xlim4[1], xlim4[2], length.out=400)
+                        ycur4 <- lapply(results, function(ri)
+                                    if (pc_is_nn(ri)) pc_curves(ri, xs4)[[1]]$y else dnorm(xs4, ri$xbar, ri$s))
+                        y_max <- max(unlist(ycur4), na.rm=TRUE)
                         ylim4 <- c(0, y_max * 1.15)
 
                         plot(xseq, dnorm(xseq, xbar1, s1), type="n",
-                             main="Process vs Specification",
+                             main=paste0("Process vs Specification", pc_basis_suffix(r1)),
                              xlab="Measurement", ylab="Density",
                              xlim=xlim4, ylim=ylim4)
 
                         for (vi in rev(seq_along(results))) {
                             ri    <- results[[vi]]
                             col_i <- VAR_PALETTE[((vi-1)%%length(VAR_PALETTE))+1]
-                            xs    <- seq(xlim4[1], xlim4[2], length.out=400)
-                            ys    <- dnorm(xs, ri$xbar, ri$s)
+                            xs    <- xs4
+                            ys    <- ycur4[[vi]]; ys[!is.finite(ys)] <- 0
                             polygon(c(xs, rev(xs)), c(ys, rep(0,length(ys))),
                                     col=paste0(col_i,"44"), border=NA)
                             lines(xs, ys, col=col_i, lwd=2)
@@ -3104,6 +4269,10 @@ processcapability <- function(
                         if (!is.na(cpk1))
                             legend("topleft",
                                    legend=sprintf("Cpk = %.4f", cpk1),
+                                   bty="o", bg="#FFFFF0", cex=0.8, box.lwd=0.5)
+                        else if (pc_is_nn(r1) && !is.na(ppk1))
+                            legend("topleft",
+                                   legend=sprintf("Ppk = %.4f (%s)", ppk1, pc_basis_label(r1)),
                                    bty="o", bg="#FFFFF0", cex=0.8, box.lwd=0.5)
                         grid(col="grey92", lty=1, lwd=0.5)
                     } else plot.new()
@@ -3174,10 +4343,11 @@ processcapability <- function(
                             sprintf("USL = %s", if (!is.null(usl)) formatC(usl,4,format="f") else "N/A"),
                             sprintf("Target = %s", if (!is.null(target)) formatC(target,4,format="f") else "N/A"),
                             "",
-                            "── WITHIN ──",
+                            if (pc_is_nn(r1)) c("── DISTRIBUTION ──", pc_basis_label(r1), ""),
+                            if (!pc_is_nn(r1) || !is.na(cp1)) c("── WITHIN ──",
                             sprintf("Cp  = %s", if (!is.na(cp1))  formatC(cp1, 4,format="f") else "N/A"),
                             sprintf("Cpk = %s", if (!is.na(cpk1)) formatC(cpk1,4,format="f") else "N/A"),
-                            "",
+                            ""),
                             "── OVERALL ──",
                             sprintf("Pp  = %s", if (!is.na(pp1))  formatC(pp1, 4,format="f") else "N/A"),
                             sprintf("Ppk = %s", if (!is.na(ppk1)) formatC(ppk1,4,format="f") else "N/A"),
@@ -3206,6 +4376,7 @@ processcapability <- function(
 
                     mtext(outer_title, outer=TRUE, cex=1.05, font=2, col="#2C3E50")
                     par(op)   # Reset par immediately — not via on.exit
+                    invisible(NULL)
                 })
             }, error=function(e) warns$warn(gtxtf("Main panel error: %s", e$message)))
 
@@ -3233,10 +4404,17 @@ processcapability <- function(
                     }))
 
                     # ── ggplot: Overlay Density + Spec ──────────────────────
+                    # bin edges on the spec limits; a value equal to USL is drawn inside
+                    brk_gg <- pc_hist(plot_df$value, lsl, usl, max(8, ceiling(sqrt(n1))))$breaks
+                    plot_df$value_h <- plot_df$value
+                    if (!is.null(usl)) {
+                        on_usl <- abs(plot_df$value_h - usl) <= diff(brk_gg[1:2]) * 1e-9
+                        plot_df$value_h[on_usl] <- usl - diff(brk_gg[1:2]) * 1e-6
+                    }
                     p_dens <- ggplot2::ggplot(plot_df,
                                  ggplot2::aes(x=value, fill=variable, color=variable)) +
-                        ggplot2::geom_histogram(ggplot2::aes(y=ggplot2::after_stat(density)),
-                                     alpha=0.35, bins=max(8, ceiling(sqrt(n1))),
+                        ggplot2::geom_histogram(ggplot2::aes(x=value_h, y=ggplot2::after_stat(density)),
+                                     alpha=0.35, breaks=brk_gg, closed="left",
                                      position="identity") +
                         ggplot2::geom_density(alpha=0, linewidth=1.2) +
                         ggplot2::scale_fill_manual(values=VAR_PALETTE) +
@@ -3260,13 +4438,14 @@ processcapability <- function(
                         ggplot2::annotate("text", x=target, y=Inf, label="Target", color="#27AE60",
                                           vjust=1.5, hjust=-0.2, size=3.5)
 
-                    spssRGraphics.Submit({
+                    pc_draw({
                         print(p_dens)
                         if (!is.null(logo_img)) tryCatch(
                             grid::grid.raster(logo_img, x=0.97, y=0.97,
                                 width=grid::unit(0.08,"npc"), height=grid::unit(0.07,"npc"),
                                 just=c("right","top")),
                             error=function(e) invisible(NULL))
+                        invisible(NULL)
                     })
 
                     # ── ggplot: Box Plot ──────────────────────────────────────
@@ -3290,21 +4469,23 @@ processcapability <- function(
                         if (!is.null(target)) p_box <- p_box +
                             ggplot2::geom_hline(yintercept=target, color="#27AE60", linewidth=1, linetype="dotted")
 
-                        spssRGraphics.Submit({
+                        pc_draw({
                             print(p_box)
                             if (!is.null(logo_img)) tryCatch(
                                 grid::grid.raster(logo_img, x=0.97, y=0.97,
                                     width=grid::unit(0.08,"npc"), height=grid::unit(0.07,"npc"),
                                     just=c("right","top")),
                                 error=function(e) invisible(NULL))
+                            invisible(NULL)
                         })
                     }, error = function(e) {
-                        tryCatch(spssRGraphics.Submit({
+                        tryCatch(pc_draw({
                             plot.new(); plot.window(xlim=c(0,1), ylim=c(0,1))
                             title(main="Box Plot — All Variables", col.main="#2C3E50")
                             text(0.5, 0.5,
                                  paste0("Box Plot could not be drawn:\n", conditionMessage(e)),
                                  col="#E74C3C", cex=0.8)
+                            invisible(NULL)
                         }), error = function(e2) invisible(NULL))
                     })
 
@@ -3318,13 +4499,14 @@ processcapability <- function(
                                       x="Theoretical Quantiles", y="Sample Quantiles",
                                       color="Variable") +
                         theme_cap
-                    spssRGraphics.Submit({
+                    pc_draw({
                         print(p_qq)
                         if (!is.null(logo_img)) tryCatch(
                             grid::grid.raster(logo_img, x=0.97, y=0.97,
                                 width=grid::unit(0.08,"npc"), height=grid::unit(0.07,"npc"),
                                 just=c("right","top")),
                             error=function(e) invisible(NULL))
+                        invisible(NULL)
                     })
 
                     # ── ggplot: Run Chart ─────────────────────────────────────
@@ -3349,13 +4531,14 @@ processcapability <- function(
                         ggplot2::geom_hline(yintercept=lsl, color="#E74C3C", linewidth=1, linetype="dashed")
                     if (!is.null(usl)) p_run <- p_run +
                         ggplot2::geom_hline(yintercept=usl, color="#E74C3C", linewidth=1, linetype="dashed")
-                    spssRGraphics.Submit({
+                    pc_draw({
                         print(p_run)
                         if (!is.null(logo_img)) tryCatch(
                             grid::grid.raster(logo_img, x=0.97, y=0.97,
                                 width=grid::unit(0.08,"npc"), height=grid::unit(0.07,"npc"),
                                 just=c("right","top")),
                             error=function(e) invisible(NULL))
+                        invisible(NULL)
                     })
 
                     # ── ggplot: Capability Index Comparison (multi-var) ───────
@@ -3389,13 +4572,14 @@ processcapability <- function(
                                 ggplot2::labs(title="Capability Index Comparison",
                                               x="Index", y="Value", fill="Variable") +
                                 theme_cap
-                            spssRGraphics.Submit({
+                            pc_draw({
                                 print(p_idx)
                         if (!is.null(logo_img)) tryCatch(
                             grid::grid.raster(logo_img, x=0.97, y=0.97,
                                 width=grid::unit(0.08,"npc"), height=grid::unit(0.07,"npc"),
                                 just=c("right","top")),
                             error=function(e) invisible(NULL))
+                                invisible(NULL)
                             })
                         }
                     }
@@ -3427,7 +4611,7 @@ processcapability <- function(
                             if (!is.null(lsl)) { spec_lbl<-c(spec_lbl,sprintf("LSL=%.4f",lsl)); spec_col<-c(spec_col,"#9B59B6"); spec_lty<-c(spec_lty,3L) }
                             if (!is.null(usl)) { spec_lbl<-c(spec_lbl,sprintf("USL=%.4f",usl)); spec_col<-c(spec_col,"#9B59B6"); spec_lty<-c(spec_lty,3L) }
 
-                            spssRGraphics.Submit({
+                            pc_draw({
                                 graphics::layout(1); par(mfrow=c(1,1))
                                 op_i <- par(mar=c(4,4.5,3.5,2))
                                 on.exit(par(op_i), add=TRUE)
@@ -3452,12 +4636,13 @@ processcapability <- function(
                                        col=c("#27AE60","#E74C3C","#E74C3C", spec_col),
                                        lty=c(1L,2L,2L,spec_lty), lwd=2, cex=0.78, bty="n")
                                 grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
                             })
 
                             # ── MR-chart (separate Submit) ─────────────────────
                             mr_ooc  <- which(mr > imrd$mr_ucl)
                             ylim_mr <- c(0, max(imrd$mr_ucl, max(mr), na.rm=TRUE)*1.18)
-                            spssRGraphics.Submit({
+                            pc_draw({
                                 graphics::layout(1); par(mfrow=c(1,1))
                                 op_m <- par(mar=c(4,4.5,3.5,2))
                                 on.exit(par(op_m), add=TRUE)
@@ -3478,6 +4663,7 @@ processcapability <- function(
                                        col=c("#27AE60","#E74C3C"), lty=c(1,2),
                                        lwd=2, cex=0.78, bty="n")
                                 grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
                             })
                         }, error=function(e) warns$warn(gtxtf("I-MR chart error (%s): %s", ri$varlab, e$message)))
                     })
@@ -3487,9 +4673,150 @@ processcapability <- function(
             # ─────────────────────────────────────────────────────────────
             # CHART SET 3: Violin Plot
             # ─────────────────────────────────────────────────────────────
+            # ── Non-normal capability charts (DISTRIBUTION keyword) ───────────
+            for (rvn in results) {
+                if (is.null(rvn$nn_info)) next
+                local({
+                    ri <- rvn; ni <- ri$nn_info
+                    tryCatch({
+                        if (ch_normalprob && ni$dist != "EMPIRICAL") {
+                            pp <- pc_nn_probplot(ni)
+                            pc_draw({
+                                graphics::layout(1); par(mfrow=c(1,1))
+                                op_p <- par(mar=c(4.5,4.5,3.5,2)); on.exit(par(op_p), add=TRUE)
+                                ok <- is.finite(pp$theo) & is.finite(pp$obs)
+                                plot(pp$theo[ok], pp$obs[ok], pch=19, col="#2980B9", cex=0.7,
+                                     main=paste0("Probability Plot — ", ni$label, "  —  ", ri$varlab),
+                                     xlab=paste0("Fitted quantile (", pp$scale, ")"), ylab=paste0("Observed (", pp$scale, ")"))
+                                abline(0, 1, col="#E74C3C", lwd=2)
+                                legend("topleft", bty="n", cex=0.8,
+                                       legend=if (is.finite(ni$ad_p %||% NA)) sprintf("AD = %.3f, p = %.4f", ni$ad, ni$ad_p) else "")
+                                grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
+                            })
+                        }
+                        if (ch_capability || ch_histogram) {
+                            pc_draw({
+                                graphics::layout(1); par(mfrow=c(1,1))
+                                op_h <- par(mar=c(4.5,4.5,3.5,2)); on.exit(par(op_h), add=TRUE)
+                                xl <- range(c(ni$x, ni$lsl, ni$usl, ni$q), na.rm=TRUE); xl <- xl + diff(xl)*0.05*c(-1,1)
+                                xs <- seq(xl[1], xl[2], length.out=400); ys <- pc_nn_density(ni, xs)
+                                h  <- pc_hist(ni$x, ni$lsl, ni$usl, max(8, min(40, ceiling(sqrt(ni$n)))))
+                                yl <- c(0, max(c(h$density, ys), na.rm=TRUE) * 1.15)
+                                plot(h, freq=FALSE, col="#AED6F1", border="white", xlim=xl, ylim=yl,
+                                     main=paste0("Non-Normal Capability — ", ni$label, "  —  ", ri$varlab),
+                                     xlab=ri$varlab, ylab="Density")
+                                lines(xs, ys, col="#2C3E50", lwd=2)
+                                if (!is.null(ni$lsl)) abline(v=ni$lsl, col="#E74C3C", lwd=2, lty=2)
+                                if (!is.null(ni$usl)) abline(v=ni$usl, col="#E74C3C", lwd=2, lty=2)
+                                abline(v=ni$q[c(1,3)], col="#7F8C8D", lwd=1.5, lty=3); abline(v=ni$q[2], col="#27AE60", lwd=1.5)
+                                legend("topright", bty="n", cex=0.78,
+                                       legend=c(sprintf("Pp = %s   Ppk = %s", if (is.finite(ni$pp)) sprintf("%.3f", ni$pp) else "N/A", sprintf("%.3f", ni$ppk)),
+                                                sprintf("Expected PPM = %.1f", ni$exp[3]), "LSL / USL", "Process limits (percentiles)", "Median"),
+                                       col=c(NA, NA, "#E74C3C", "#7F8C8D", "#27AE60"), lty=c(NA, NA, 2, 3, 1), lwd=2)
+                                grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
+                            })
+                        }
+                    }, error=function(e) warns$warn(gtxtf("Non-normal chart error (%s): %s", ri$varlab, e$message)))
+                })
+            }
+
+            # ── Group-based charts (only when GROUPVAR is set) ─────────────────
+            if (ch_imr) {
+                for (rvx in results) {
+                    if (is.null(rvx$xbar_info)) next
+                    local({
+                        ri <- rvx; xi <- ri$xbar_info; sg <- xi$sg; k <- nrow(sg)
+                        dn <- if (xi$type == "R") "Range" else "Std Dev"
+                        tryCatch({
+                            pc_draw({
+                                graphics::layout(1); par(mfrow=c(1,1))
+                                op_x <- par(mar=c(5,4.5,3.5,2)); on.exit(par(op_x), add=TRUE)
+                                yl <- range(c(sg$mean, xi$x_ucl, xi$x_lcl), na.rm=TRUE); yl <- yl + diff(yl)*0.12*c(-1,1)
+                                plot(seq_len(k), sg$mean, type="o", pch=19, col="#2980B9", lwd=1.5, xaxt="n", ylim=yl, xlim=c(0.5, k + 0.5),
+                                     main=paste0("Xbar Chart (subgroups: ", as.character(groupvar), ")  —  ", ri$varlab),
+                                     xlab=as.character(groupvar), ylab="Subgroup Mean")
+                                axis(1, at=seq_len(k), labels=sg$group, las=if (k > 8) 2 else 1, cex.axis=0.8)
+                                abline(h=xi$grand, col="#27AE60", lwd=2)
+                                segments(seq_len(k) - 0.45, xi$x_ucl, seq_len(k) + 0.45, xi$x_ucl, col="#E74C3C", lwd=2, lty=2)
+                                segments(seq_len(k) - 0.45, xi$x_lcl, seq_len(k) + 0.45, xi$x_lcl, col="#E74C3C", lwd=2, lty=2)
+                                if (length(xi$x_ooc)) points(xi$x_ooc, sg$mean[xi$x_ooc], pch=21, cex=2, col="#E74C3C", bg="#FDEDEC", lwd=2)
+                                legend("topright", legend=c(sprintf("CL = %.4f", xi$grand),
+                                       if (xi$equal_n) sprintf("UCL = %.4f", xi$x_ucl[1]) else "UCL (varies with n)",
+                                       if (xi$equal_n) sprintf("LCL = %.4f", xi$x_lcl[1]) else "LCL (varies with n)"),
+                                       col=c("#27AE60","#E74C3C","#E74C3C"), lty=c(1,2,2), lwd=2, cex=0.78, bty="n")
+                                grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
+                            })
+                            pc_draw({
+                                graphics::layout(1); par(mfrow=c(1,1))
+                                op_d <- par(mar=c(5,4.5,3.5,2)); on.exit(par(op_d), add=TRUE)
+                                yl <- c(0, max(c(xi$stat, xi$ucl), na.rm=TRUE) * 1.15)
+                                plot(seq_len(k), xi$stat, type="o", pch=19, col="#E67E22", lwd=1.5, xaxt="n", ylim=yl, xlim=c(0.5, k + 0.5),
+                                     main=paste0(if (xi$type == "R") "R Chart" else "S Chart", " (subgroups: ", as.character(groupvar), ")  —  ", ri$varlab),
+                                     xlab=as.character(groupvar), ylab=paste("Subgroup", dn))
+                                axis(1, at=seq_len(k), labels=sg$group, las=if (k > 8) 2 else 1, cex.axis=0.8)
+                                segments(seq_len(k) - 0.45, xi$cl,  seq_len(k) + 0.45, xi$cl,  col="#27AE60", lwd=2)
+                                segments(seq_len(k) - 0.45, xi$ucl, seq_len(k) + 0.45, xi$ucl, col="#E74C3C", lwd=2, lty=2)
+                                segments(seq_len(k) - 0.45, xi$lcl, seq_len(k) + 0.45, xi$lcl, col="#E74C3C", lwd=2, lty=2)
+                                if (length(xi$d_ooc)) points(xi$d_ooc, xi$stat[xi$d_ooc], pch=21, cex=2, col="#E74C3C", bg="#FDEDEC", lwd=2)
+                                legend("topright", legend=c(if (xi$equal_n) sprintf("CL = %.4f", xi$cl[1]) else "CL (varies with n)",
+                                       if (xi$equal_n) sprintf("UCL = %.4f", xi$ucl[1]) else "UCL (varies with n)"),
+                                       col=c("#27AE60","#E74C3C"), lty=c(1,2), lwd=2, cex=0.78, bty="n")
+                                grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
+                            })
+                        }, error=function(e) warns$warn(gtxtf("Xbar chart error (%s): %s", ri$varlab, e$message)))
+                    })
+                }
+            }
+            if (ch_boxplot || ch_histogram) {
+                for (rvg in results) {
+                    if (is.null(rvg$groups)) next
+                    okg <- !is.na(rvg$groups)
+                    gl  <- unique(as.character(rvg$groups[okg]))
+                    if (length(gl) < 2 || length(gl) > 30) next
+                    local({
+                        ri <- rvg; gf <- factor(as.character(ri$groups[okg]), levels=gl); xd <- ri$data[okg]
+                        tryCatch({
+                            if (ch_boxplot) pc_draw({
+                                graphics::layout(1); par(mfrow=c(1,1))
+                                op_b <- par(mar=c(6,4.5,3.5,2)); on.exit(par(op_b), add=TRUE)
+                                yl <- range(c(xd, lsl, usl), na.rm=TRUE); yl <- yl + diff(yl)*0.08*c(-1,1)
+                                boxplot(xd ~ gf, col=VAR_PALETTE[((seq_along(gl)-1) %% length(VAR_PALETTE)) + 1],
+                                        border="#2C3E50", ylim=yl, las=if (length(gl) > 8) 2 else 1, cex.axis=0.8,
+                                        main=paste0("Box Plot by ", as.character(groupvar), "  —  ", ri$varlab),
+                                        xlab=as.character(groupvar), ylab="Measurement", outcol="#E74C3C", pch=19)
+                                points(seq_along(gl), tapply(xd, gf, mean), pch=23, bg="white", cex=1.1)
+                                if (!is.null(lsl)) abline(h=lsl, col="#9B59B6", lwd=1.5, lty=3)
+                                if (!is.null(usl)) abline(h=usl, col="#9B59B6", lwd=1.5, lty=3)
+                                grid(col="grey92", lty=1, lwd=0.5)
+                                invisible(NULL)
+                            })
+                            if (ch_histogram && length(gl) <= 12) pc_draw({
+                                nr <- ceiling(length(gl) / 3); nc <- min(3, length(gl))
+                                op_h <- par(mfrow=c(nr, nc), mar=c(3.5,3.5,2.5,1), oma=c(0,0,2.5,0)); on.exit(par(op_h), add=TRUE)
+                                brks <- pc_hist(c(xd, lsl, usl), lsl, usl, 20)$breaks
+                                for (li in seq_along(gl)) {
+                                    v <- xd[gf == gl[li]]
+                                    plot(pc_hist(v, lsl, usl, breaks=brks), freq=FALSE, col=paste0(VAR_PALETTE[((li-1) %% length(VAR_PALETTE)) + 1], "88"),
+                                         border="white", main=sprintf("%s (n=%d)", gl[li], length(v)), xlab="", ylab="", xlim=range(brks))
+                                    if (length(v) > 1 && sd(v) > 0) curve(dnorm(x, mean(v), sd(v)), add=TRUE, col="#2C3E50", lwd=1.5)
+                                    if (!is.null(lsl)) abline(v=lsl, col="#E74C3C", lwd=1.5, lty=2)
+                                    if (!is.null(usl)) abline(v=usl, col="#E74C3C", lwd=1.5, lty=2)
+                                }
+                                mtext(paste0("Histograms by ", as.character(groupvar), "  —  ", ri$varlab), outer=TRUE, cex=1.1, font=2)
+                                invisible(NULL)
+                            })
+                        }, error=function(e) warns$warn(gtxtf("Group chart error (%s): %s", ri$varlab, e$message)))
+                    })
+                }
+            }
+
             if (ch_violin) {
                 tryCatch({
-                    spssRGraphics.Submit({
+                    pc_draw({
                         graphics::layout(1); par(mfrow=c(1,1))
                         op <- par(mar=c(5,4.5,3,2))
                         # par reset done explicitly at block end (on.exit fires on outer fn, not here)
@@ -3534,6 +4861,7 @@ processcapability <- function(
                         draw_spec_h()
                         spec_legend()
                         par(op)
+                        invisible(NULL)
                     })
                 }, error=function(e) warns$warn(gtxtf("Violin plot error: %s", e$message)))
             }
@@ -3543,7 +4871,7 @@ processcapability <- function(
             # ─────────────────────────────────────────────────────────────
             if (ch_kde) {
                 tryCatch({
-                    spssRGraphics.Submit({
+                    pc_draw({
                         graphics::layout(1); par(mfrow=c(1,1))
                         op <- par(mar=c(4,4.5,3,2))
                         # par reset done explicitly at block end (on.exit fires on outer fn, not here)
@@ -3579,6 +4907,7 @@ processcapability <- function(
                                         extra_lty=c(1L,3L))
                         grid(col="grey92", lty=1, lwd=0.5)
                         par(op)
+                        invisible(NULL)
                     })
                 }, error=function(e) warns$warn(gtxtf("KDE plot error: %s", e$message)))
             }
@@ -3588,7 +4917,7 @@ processcapability <- function(
             # ─────────────────────────────────────────────────────────────
             if (ch_run && n_vars > 0) {
                 tryCatch({
-                    spssRGraphics.Submit({
+                    pc_draw({
                         graphics::layout(1); par(mfrow=c(1,1))  # reset any prior state
                         ncols_r <- min(2L, n_vars)
                         nrows_r <- ceiling(n_vars / ncols_r)
@@ -3632,6 +4961,7 @@ processcapability <- function(
                         n_leftover <- nrows_r * ncols_r - n_vars
                         if (n_leftover > 0L) for (.k in seq_len(n_leftover)) plot.new()
                         par(op)
+                        invisible(NULL)
                     })
                 }, error=function(e) warns$warn(gtxtf("Run chart error: %s", e$message)))
             }
@@ -3663,27 +4993,18 @@ processcapability <- function(
                     cpm_c <- ri_c$cpm
 
                     # ── Extra metrics beyond the standard set ───────────────────────
-                    # Shapiro-Wilk normality
-                    sw_p  <- tryCatch({
-                        swt <- shapiro.test(if (n_c > 5000) sample(dat_c,5000) else dat_c)
-                        swt$p.value
-                    }, error=function(e) NA_real_)
-                    sw_w  <- tryCatch(shapiro.test(if (n_c>5000) sample(dat_c,5000) else dat_c)$statistic,
-                                      error=function(e) NA_real_)
-                    normal_ok <- !is.na(sw_p) && sw_p > 0.05
+                    # Goodness of fit of the basis distribution (Shapiro-Wilk when normal)
+                    fs_c  <- pc_fit_summary(ri_c, dist_alpha_val)
+                    sw_p  <- fs_c$p
+                    sw_w  <- fs_c$stat
+                    normal_ok <- isTRUE(fs_c$ok)
+                    nn_c  <- pc_is_nn(ri_c); blab_c <- pc_basis_label(ri_c)
 
-                    # PPM observed
-                    obs_b <- if (!is.null(lsl)) sum(dat_c < lsl) / n_c * 1e6 else NA
-                    obs_a <- if (!is.null(usl)) sum(dat_c > usl) / n_c * 1e6 else NA
-                    obs_t <- if (any(!is.na(c(obs_b,obs_a)))) sum(c(obs_b,obs_a),na.rm=TRUE) else NA
-                    # PPM expected overall
-                    exp_b_ov <- if (!is.null(lsl)) pnorm((lsl-xb_c)/so_c)*1e6 else NA
-                    exp_a_ov <- if (!is.null(usl)) (1-pnorm((usl-xb_c)/so_c))*1e6 else NA
-                    exp_t_ov <- if (any(!is.na(c(exp_b_ov,exp_a_ov)))) sum(c(exp_b_ov,exp_a_ov),na.rm=TRUE) else NA
-                    # PPM expected within
-                    exp_b_wi <- if (!is.null(lsl)) pnorm((lsl-xb_c)/sw_c)*1e6 else NA
-                    exp_a_wi <- if (!is.null(usl)) (1-pnorm((usl-xb_c)/sw_c))*1e6 else NA
-                    exp_t_wi <- if (any(!is.na(c(exp_b_wi,exp_a_wi)))) sum(c(exp_b_wi,exp_a_wi),na.rm=TRUE) else NA
+                    # PPM observed / expected overall / expected within (basis distribution)
+                    pp_c3 <- pc_ppm(ri_c, lsl, usl)
+                    obs_b <- pp_c3$obs[1]; obs_a <- pp_c3$obs[2]; obs_t <- pp_c3$obs[3]
+                    exp_b_ov <- pp_c3$ov[1]; exp_a_ov <- pp_c3$ov[2]; exp_t_ov <- pp_c3$ov[3]
+                    exp_b_wi <- pp_c3$wi[1]; exp_a_wi <- pp_c3$wi[2]; exp_t_wi <- pp_c3$wi[3]
 
                     # DPMO = ppm (same unit; label it DPMO for Six Sigma context)
                     dpmo_ov <- exp_t_ov
@@ -3700,19 +5021,17 @@ processcapability <- function(
                     # per-variable Z-Bench/Benchmark Sigma tables — the two use
                     # different sigma estimators and will not numerically match.
                     dpo_wi   <- if (!is.na(exp_t_wi)) exp_t_wi/1e6 else NA
-                    z_lt     <- if (!is.na(dpo_wi) && dpo_wi > 0 && dpo_wi < 1)
+                    # within-subgroup sigma measures SHORT-term variation, so the
+                    # Z-bench from within PPM is Z_st; Z_lt = Z_st - 1.5 (previously
+                    # the within value was labelled Z_lt and 1.5 was added to it)
+                    z_st     <- if (!is.na(dpo_wi) && dpo_wi > 0 && dpo_wi < 1)
                                     -qnorm(dpo_wi) else NA
-                    z_st     <- if (!is.na(z_lt)) z_lt + 1.5 else NA   # 1.5-sigma drift
+                    z_lt     <- if (!is.na(z_st)) z_st - 1.5 else NA   # 1.5-sigma drift
 
                     # CI on Cpk (approximate, Bissell 1990)
                     cpk_ci_lo <- NA; cpk_ci_hi <- NA
-                    if (!is.null(cpk_c) && !is.na(cpk_c) && n_c >= 5 &&
-                        !is.null(conf)) {
-                        alpha  <- 1 - conf
-                        z_a2   <- qnorm(1 - alpha/2)
-                        se_cpk <- cpk_c * sqrt(1/(9*n_c*cpk_c^2) + 1/(2*(n_c-1)))
-                        cpk_ci_lo <- cpk_c - z_a2 * se_cpk
-                        cpk_ci_hi <- cpk_c + z_a2 * se_cpk
+                    if (!is.null(ri_c$ci_cpk) && length(ri_c$ci_cpk) == 2) {   # same interval as the pivot table
+                        cpk_ci_lo <- ri_c$ci_cpk[1]; cpk_ci_hi <- ri_c$ci_cpk[2]
                     }
 
                     # Grade (based on Cpk, or Ppk if no within SD)
@@ -3751,7 +5070,7 @@ processcapability <- function(
                     fmtpct  <- function(v) if (!is.null(v) && !is.na(v)) sprintf("%.4f%%", v) else "—"
 
                     tryCatch({
-                        spssRGraphics.Submit({
+                        pc_draw({
                             # Layout matrix:
                             #  1 1 1 1   ← header bar
                             #  2 3 3 4   ← process data | histogram | cap overall
@@ -3769,7 +5088,7 @@ processcapability <- function(
                             par(mar=c(0,0,0,0))
                             plot.new(); plot.window(xlim=c(0,1), ylim=c(0,1))
                             rect(0,0,1,1, col="#2C3E50", border=NA)
-                            title_txt <- paste0("Process Capability Analysis  —  ", vlab)
+                            title_txt <- paste0("Process Capability Analysis", pc_basis_suffix(ri_c), "  —  ", vlab)
                             text(0.5, 0.70, title_txt,
                                  col="white", font=2, cex=1.10, adj=c(0.5,0.5))
                             meta_parts <- c(
@@ -3813,11 +5132,11 @@ processcapability <- function(
 
                             # Section: Normality Test
                             rect(0,0.30,1,0.60, col="#FDFEFE", border=NA)
-                            text(0.5, 0.595, "Normality (Shapiro-Wilk)", font=2, cex=0.78,
+                            text(0.5, 0.595, if (nn_c) paste0("Fit: ", blab_c) else fs_c$test, font=2, cex=0.78,
                                  adj=c(0.5,1), col="#1A5276")
                             abline(h=0.555, col="#D5DBDB", lwd=0.8)
-                            if (!is.na(sw_w)) {
-                                text(0.04, 0.525, "W statistic", cex=0.68, adj=c(0,0.5))
+                            if (!is.na(sw_w) || !is.na(sw_p)) {
+                                text(0.04, 0.525, fs_c$stat_lab, cex=0.68, adj=c(0,0.5))
                                 text(0.96, 0.525, formatC(as.numeric(sw_w),4,format="f"),
                                      cex=0.68, adj=c(1,0.5))
                                 text(0.04, 0.487, "p-value",    cex=0.68, adj=c(0,0.5))
@@ -3826,7 +5145,7 @@ processcapability <- function(
                                      col=if(normal_ok) "#27AE60" else "#E74C3C")
                                 text(0.04, 0.450, "Decision",   cex=0.68, adj=c(0,0.5))
                                 text(0.96, 0.450,
-                                     if(normal_ok) "Normal (p>0.05)" else "Non-normal",
+                                     if (nn_c) fs_c$decision else if(normal_ok) "Normal (p>0.05)" else "Non-normal",
                                      cex=0.68, adj=c(1,0.5),
                                      col=if(normal_ok) "#27AE60" else "#E74C3C", font=2)
                             } else {
@@ -3853,29 +5172,29 @@ processcapability <- function(
                             xlim_c <- c(xlim_c[1]-pad, xlim_c[2]+pad)
                             nbr_c  <- max(8L, min(30L, ceiling(sqrt(n_c)*1.5)))
 
-                            h_obj <- hist(dat_c, breaks=nbr_c, plot=FALSE)
-                            ylim_h <- c(0, max(h_obj$density)*1.45)
+                            h_obj <- pc_hist(dat_c, lsl, usl, nbr_c)
+                            xseq_c <- seq(xlim_c[1], xlim_c[2], length.out=600)
+                            crv_c  <- pc_curves(ri_c, xseq_c)
+                            ylim_h <- c(0, max(c(h_obj$density, unlist(lapply(crv_c, `[[`, "y"))), na.rm=TRUE)*1.30)
 
                             # ±3σ within tolerance band (shaded)
-                            mu3lo <- xb_c - 3*sw_c; mu3hi <- xb_c + 3*sw_c
+                            mu3lo <- xb_c - sigma_half*sw_c; mu3hi <- xb_c + sigma_half*sw_c
                             plot(h_obj, freq=FALSE, col="#AED6F1", border="#FFFFFF",
                                  main="", xlab="", ylab="Density",
                                  xlim=xlim_c, ylim=ylim_h,
                                  cex.axis=0.78, cex.lab=0.82)
-                            title(main=paste0("Capability Report — ", vlab),
+                            title(main=paste0("Capability Report", pc_basis_suffix(ri_c), " — ", vlab),
                                   cex.main=0.88, font.main=2, col.main="#2C3E50")
 
-                            # ±3σ within band
-                            rect(max(xlim_c[1],mu3lo), 0, min(xlim_c[2],mu3hi), ylim_h[2],
-                                 col=adjustcolor("#27AE60",alpha.f=0.07), border=NA)
+                            # ±3σ within band (normal basis only)
+                            if (!nn_c)
+                                rect(max(xlim_c[1],mu3lo), 0, min(xlim_c[2],mu3hi), ylim_h[2],
+                                     col=adjustcolor("#27AE60",alpha.f=0.07), border=NA)
 
-                            xseq_c <- seq(xlim_c[1], xlim_c[2], length.out=600)
-                            # Overall curve — dashed
-                            lines(xseq_c, dnorm(xseq_c, xb_c, so_c),
-                                  col="#E74C3C", lwd=2.2, lty=2)
-                            # Within curve — solid
-                            lines(xseq_c, dnorm(xseq_c, xb_c, sw_c),
-                                  col="#2C3E50", lwd=2.2, lty=1)
+                            # Fitted curves: Within (solid) + Overall (dashed) for normal,
+                            # or the chosen distribution's density
+                            for (cv in rev(crv_c))
+                                lines(xseq_c, cv$y, col=cv$col, lwd=2.2, lty=cv$lty)
 
                             if (!is.null(lsl)) {
                                 abline(v=lsl, col="#E74C3C", lwd=2.0, lty=1)
@@ -3893,6 +5212,11 @@ processcapability <- function(
                                       col="#27AE60", line=0.2)
                             }
 
+                            if (nn_c)
+                                legend("topright", legend = c(paste0(blab_c, " fit (Pp/Ppk)"), "Spec limits"),
+                                       lty = c(1,1), col = c("#2C3E50","#E74C3C"), lwd = c(2,2),
+                                       cex = 0.72, bty="o", bg = adjustcolor("white",0.85))
+                            else
                             legend("topright",
                                    legend = c("Within (Cp/Cpk)","Overall (Pp/Ppk)",
                                               "Spec limits","±3σ Within"),
@@ -3911,7 +5235,7 @@ processcapability <- function(
                             plot.new(); plot.window(xlim=c(0,1), ylim=c(0,1))
                             rect(0,0,1,1, col="#F8F9FA", border="#CED4DA", lwd=1.2)
                             rect(0,0.88,1,1, col="#EBF5FB", border=NA)
-                            text(0.5, 0.975, "Overall Capability", font=2, cex=0.82,
+                            text(0.5, 0.975, if (nn_c) paste0("Overall (", blab_c, ")") else "Overall Capability", font=2, cex=0.82,
                                  adj=c(0.5,0.5), col="#1A5276")
                             abline(h=0.88, col="#AED6F1", lwd=1.0)
 
@@ -3944,6 +5268,11 @@ processcapability <- function(
                             wi_entries <- list(
                                 list("Cp",  cp_c),  list("CPL", cpl_c),
                                 list("CPU", cpu_c), list("Cpk", cpk_c))
+                            if (nn_c && all(is.na(c(cp_c, cpk_c)))) {
+                                text(0.5, 0.5, paste0("Not defined for a fitted\n", blab_c, " distribution"),
+                                     cex=0.72, col="#888888")
+                                wi_entries <- list()
+                            }
                             for (wi in seq_along(wi_entries)) {
                                 lbl_w <- wi_entries[[wi]][[1]]
                                 val_w <- wi_entries[[wi]][[2]]
@@ -3973,8 +5302,10 @@ processcapability <- function(
 
                             # Column headers
                             cols_x <- c(0.06, 0.20, 0.34, 0.48, 0.62, 0.76, 0.90)
-                            hdrs   <- c("Metric","Observed","Exp. (Overall)","Exp. (Within)",
-                                        "DPMO","Yield %","Sigma Level (Within)")
+                            hdrs   <- if (nn_c) c("Metric","Observed",paste0("Exp. (", blab_c, ")"),"Exp. (Within)",
+                                        "DPMO","Yield % (Ov)","Z.Bench")
+                                      else c("Metric","Observed","Exp. (Overall)","Exp. (Within)",
+                                        "DPMO","Yield % (Ov)","Z.Bench")
                             for (ci2 in seq_along(hdrs)) {
                                 text(cols_x[ci2], 0.84, hdrs[ci2],
                                      cex=0.68, adj=c(0,0.5), col="#AED6F1", font=2)
@@ -3991,9 +5322,10 @@ processcapability <- function(
                                 list("PPM Total",
                                      fmtppm(obs_t), fmtppm(exp_t_ov), fmtppm(exp_t_wi),
                                      fmtppm(dpmo_ov),
-                                     fmtpct(yield_wi),
-                                     if (!is.na(z_st)) sprintf("Z_st(wi)=%.2f Z_lt(wi)=%.2f",
-                                                                z_st, z_lt) else "—"))
+                                     fmtpct(yield_ov),
+                                     paste(c(if (!is.na(z_st)) sprintf("Zb(wi)=%.2f", z_st),
+                                             if (!is.na(exp_t_ov) && exp_t_ov > 0 && exp_t_ov < 1e6) sprintf("Zb(ov)=%.2f", -qnorm(exp_t_ov/1e6))),
+                                           collapse = " ") %||% "—"))
                             for (ri2 in seq_along(rows_data)) {
                                 yp5 <- 0.62 - (ri2-1)*0.22
                                 row_bg <- if (ri2==3) "#34495E" else NA
@@ -4007,6 +5339,7 @@ processcapability <- function(
                                 }
                             }
                             graphics::layout(1)    # reset layout before returning device
+                            invisible(NULL)
                         })
                     }, error=function(e) warns$warn(gtxtf("Capability report chart error (%s): %s",
                                                            vlab, e$message)))
@@ -4017,7 +5350,7 @@ processcapability <- function(
             # ─────────────────────────────────────────────────────────────
             if (ch_sixpack) {
                 tryCatch({
-                    spssRGraphics.Submit({
+                    pc_draw({
                         op <- par(mfrow=c(3,2), mar=c(3.5,3.5,2.5,1.5),
                                   oma=c(0,0,3,0), cex.lab=0.95, cex.axis=0.85)
                         # par reset done explicitly at block end (on.exit fires on outer fn, not here)
@@ -4044,19 +5377,30 @@ processcapability <- function(
                             grid(col="grey92", lty=1, lwd=0.4)
                         })
 
-                        # 2 — Histogram
+                        # 2 — Histogram (bin edges on the spec limits; basis-distribution curve)
                         panel6_safe({
-                            hist(data1, breaks=nbr6, freq=FALSE, col="#AED6F1", border="white",
-                                 main="Histogram", xlab="Value", ylab="Density", xlim=xlim6)
+                            h6 <- pc_hist(data1, lsl, usl, nbr6)
                             xseq6 <- seq(xlim6[1], xlim6[2], length.out=200)
-                            lines(xseq6, dnorm(xseq6, xbar1, s1), col="#2980B9", lwd=2)
+                            y6c <- if (pc_is_nn(r1)) pc_curves(r1, xseq6)[[1]]$y else dnorm(xseq6, xbar1, s1)
+                            plot(h6, freq=FALSE, col="#AED6F1", border="white",
+                                 main="Histogram", xlab="Value", ylab="Density", xlim=xlim6,
+                                 ylim=c(0, max(c(h6$density, y6c), na.rm=TRUE)*1.1))
+                            lines(xseq6, y6c, col="#2980B9", lwd=2)
                             draw_spec_v()
                         })
 
-                        # 3 — Normal Q-Q
+                        # 3 — Probability plot (normal Q-Q, or the chosen distribution)
                         panel6_safe({
-                            qqnorm(data1, main="Normal Q-Q", pch=19, col="#2980B9", cex=0.55)
-                            qqline(data1, col="#E74C3C", lwd=2); grid(col="grey92",lty=1,lwd=0.4)
+                            if (pc_is_nn(r1) && !identical(r1$nn_info$dist, "EMPIRICAL")) {
+                                pp6 <- pc_nn_probplot(r1$nn_info); ok6 <- is.finite(pp6$theo) & is.finite(pp6$obs)
+                                plot(pp6$theo[ok6], pp6$obs[ok6], pch=19, col="#2980B9", cex=0.55,
+                                     main=paste0(pc_basis_label(r1), " Probability Plot"),
+                                     xlab="Fitted quantile", ylab="Observed")
+                                abline(0, 1, col="#E74C3C", lwd=2); grid(col="grey92",lty=1,lwd=0.4)
+                            } else {
+                                qqnorm(data1, main="Normal Q-Q", pch=19, col="#2980B9", cex=0.55)
+                                qqline(data1, col="#E74C3C", lwd=2); grid(col="grey92",lty=1,lwd=0.4)
+                            }
                         })
 
                         # 4 — Capability Distribution
@@ -4065,10 +5409,11 @@ processcapability <- function(
                                          if (!is.null(lsl)) abs(xbar1-lsl)+s1 else 0,
                                          if (!is.null(usl)) abs(usl-xbar1)+s1 else 0)
                             xs6   <- seq(xbar1-span6, xbar1+span6, length.out=250)
-                            ys6   <- dnorm(xs6, xbar1, s1)
+                            ys6   <- if (pc_is_nn(r1)) pc_curves(r1, xs6)[[1]]$y else dnorm(xs6, xbar1, s1)
+                            ys6[!is.finite(ys6)] <- 0
                             xlim_c6 <- range(c(xs6, lsl, usl), na.rm=TRUE)
                             plot(xs6, ys6, type="l", col="#2980B9", lwd=2,
-                                 main="Capability", xlab="Value", ylab="Density",
+                                 main=paste0("Capability", pc_basis_suffix(r1)), xlab="Value", ylab="Density",
                                  xlim=xlim_c6)
                             polygon(c(xs6,rev(xs6)),c(ys6,rep(0,length(ys6))),
                                     col="#D6EAF8", border=NA)
@@ -4076,6 +5421,9 @@ processcapability <- function(
                             draw_spec_v()
                             if (!is.na(cpk1))
                                 legend("topright", legend=sprintf("Cpk = %.3f",cpk1),
+                                       bty="o", bg="#FFFFF0", cex=0.8, box.lwd=0.5)
+                            else if (pc_is_nn(r1) && !is.na(ppk1))
+                                legend("topright", legend=sprintf("Ppk = %.3f",ppk1),
                                        bty="o", bg="#FFFFF0", cex=0.8, box.lwd=0.5)
                         })
 
@@ -4096,9 +5444,11 @@ processcapability <- function(
                                 sprintf("n   = %d",    n1),
                                 sprintf("Mean= %.4f",  xbar1),
                                 sprintf("s   = %.4f",  s1),
+                                if (pc_is_nn(r1)) paste0("Dist: ", pc_basis_label(r1)),
                                 "",
+                                if (!pc_is_nn(r1) || !is.na(cp1)) c(
                                 paste0("Cp  = ", safe_idx("", cp1)),
-                                paste0("Cpk = ", safe_idx("", cpk1)),
+                                paste0("Cpk = ", safe_idx("", cpk1))),
                                 paste0("Pp  = ", safe_idx("", pp1)),
                                 paste0("Ppk = ", safe_idx("", ppk1)),
                                 paste0("Cpm = ", safe_idx("", cpm1)),
@@ -4114,10 +5464,11 @@ processcapability <- function(
                         # cannot abort the whole Sixpack chart (incl. the Box Plot panel)
                         tryCatch(add_logo_to_plot(logo_img, "topright", size=0.10),
                                  error = function(e) invisible(NULL))
-                        tryCatch(mtext(paste0("Capability Sixpack — ", first_varlab),
+                        tryCatch(mtext(paste0("Capability Sixpack", pc_basis_suffix(r1), " — ", first_varlab),
                                        outer=TRUE, cex=1.1, font=2, col="#2C3E50"),
                                  error = function(e) invisible(NULL))
                         par(op)
+                        invisible(NULL)
                     })
                 }, error=function(e) {
                     warns$warn(gtxtf("Sixpack chart error: %s", e$message))
@@ -4139,8 +5490,8 @@ processcapability <- function(
                 if (!has_plotly) {
                     warns$warn("plotly/jsonlite not available — HTML report skipped. Install with: install.packages('plotly')")
                 } else {
-                    suppressWarnings(library(plotly))
-                    suppressWarnings(library(jsonlite))
+                    suppressPackageStartupMessages(suppressWarnings(library(plotly)))
+                    suppressPackageStartupMessages(suppressWarnings(library(jsonlite)))
                     options(plotly.validateRec = FALSE)   # suppress attribute warnings
 
                     # Plotly emits noisy "marker.*" warnings (e.g. unsupported marker
@@ -4149,7 +5500,7 @@ processcapability <- function(
                     # mute only warnings whose message mentions "marker"; everything else
                     # still surfaces normally.
                     .muffle_marker_warning <- function(w) {
-                        if (grepl("marker", conditionMessage(w), ignore.case = TRUE)) {
+                        if (grepl("marker|not in the mode|to the mode", conditionMessage(w), ignore.case = TRUE)) {
                             invokeRestart("muffleWarning")
                         }
                     }
@@ -4157,7 +5508,7 @@ processcapability <- function(
                     # `message()` conditions rather than `warning()` conditions —
                     # muffle those too so nothing "marker"-related leaks through.
                     .muffle_marker_message <- function(m) {
-                        if (grepl("marker", conditionMessage(m), ignore.case = TRUE)) {
+                        if (grepl("marker|not in the mode|to the mode", conditionMessage(m), ignore.case = TRUE)) {
                             invokeRestart("muffleMessage")
                         }
                     }
@@ -4221,6 +5572,7 @@ processcapability <- function(
                             if (length(plt_logo) && !is_subplot) p <- plotly::layout(p, images = plt_logo)
                             fig_json <- suppressMessages(suppressWarnings(plotly::plotly_json(p, FALSE)))
                             cfg <- paste0('{"responsive":true,"displayModeBar":true,',
+                                          '"editable":true,"edits":{"shapePosition":false},',
                                           '"displaylogo":false,',
                                           '"modeBarButtonsToRemove":["lasso2d","select2d"],',
                                           '"toImageButtonOptions":{"format":"png","filename":"cap_chart","scale":2}}')
@@ -4474,17 +5826,19 @@ processcapability <- function(
                                 graphics::layout(matrix(c(1,2,3,4,5,6), nrow=2, byrow=TRUE))
                                 par(oma=c(0,0,3,0), mar=c(4,4,3,1), cex=0.85)
 
-                                # P1: Density overlay
+                                # P1: Density overlay (each variable's basis distribution)
                                 xseq_ai <- seq(xl_ai[1], xl_ai[2], l=300)
+                                dens_b  <- function(ri, xs) { y <- if (pc_is_nn(ri)) pc_curves(ri, xs)[[1]]$y
+                                                              else dnorm(xs, ri$xbar, ri$s); y[!is.finite(y)] <- 0; y }
                                 yl_dn   <- c(0, max(sapply(results, function(ri)
-                                    max(dnorm(xseq_ai, ri$xbar, ri$s))))*1.35)
+                                    max(dens_b(ri, xseq_ai))))*1.35)
                                 plot(xseq_ai, dnorm(xseq_ai, results[[1]]$xbar, results[[1]]$s),
                                      type="n", xlim=xl_ai, ylim=yl_dn,
                                      xlab="Value", ylab="Density", main="Density — All Variables",
                                      cex.main=0.95, cex.lab=0.85, cex.axis=0.78)
                                 for (vi in seq_along(results)) {
                                     ri <- results[[vi]]
-                                    yk <- dnorm(xseq_ai, ri$xbar, ri$s)
+                                    yk <- dens_b(ri, xseq_ai)
                                     polygon(c(xseq_ai, rev(xseq_ai)), c(yk, rep(0,length(xseq_ai))),
                                             col=paste0(substr(col_fn(vi),1,7),"22"), border=NA)
                                     lines(xseq_ai, yk, col=col_fn(vi), lwd=2)
@@ -4492,7 +5846,7 @@ processcapability <- function(
                                 if(!is.null(lsl))    abline(v=lsl,    col="#E74C3C", lwd=1.8, lty=2)
                                 if(!is.null(usl))    abline(v=usl,    col="#E74C3C", lwd=1.8, lty=2)
                                 if(!is.null(target)) abline(v=target, col="#27AE60", lwd=1.5, lty=3)
-                                legend("topleft", sapply(results, `[[`, "varlab"),
+                                legend("topleft", sapply(results, function(ri) paste0(ri$varlab, pc_basis_suffix(ri))),
                                        col=sapply(seq_along(results), col_fn),
                                        lwd=2, cex=0.7, bty="n")
                                 grid(col="grey92", lty=1)
@@ -4520,14 +5874,15 @@ processcapability <- function(
                                 # P3: Process vs Spec (first var)
                                 r1   <- results[[1]]
                                 xseq3 <- seq(xl_ai[1], xl_ai[2], l=300)
-                                yl3   <- c(0, max(dnorm(xseq3, r1$xbar, r1$s))*1.35)
-                                plot(xseq3, dnorm(xseq3, r1$xbar, r1$s), type="l",
+                                y3d   <- dens_b(r1, xseq3)
+                                yl3   <- c(0, max(y3d)*1.35)
+                                plot(xseq3, y3d, type="l",
                                      col="#2980B9", lwd=2.5, xlim=xl_ai, ylim=yl3,
                                      xlab="Value", ylab="Density",
-                                     main=paste0("Process vs Spec — ", r1$varlab),
+                                     main=paste0("Process vs Spec", pc_basis_suffix(r1), " — ", r1$varlab),
                                      cex.main=0.95, cex.lab=0.85, cex.axis=0.78)
                                 polygon(c(xseq3, rev(xseq3)),
-                                        c(dnorm(xseq3,r1$xbar,r1$s), rep(0,length(xseq3))),
+                                        c(y3d, rep(0,length(xseq3))),
                                         col="#2980B922", border=NA)
                                 if(!is.null(lsl))    abline(v=lsl,    col="#E74C3C", lwd=2, lty=2)
                                 if(!is.null(usl))    abline(v=usl,    col="#E74C3C", lwd=2, lty=2)
@@ -4570,10 +5925,10 @@ processcapability <- function(
                                 rect(0,0,1,1, col="#F8F9FA", border="#D5D8DC")
                                 title(main="Process Summary", cex.main=0.95, col.main="#2C3E50", font.main=2)
                                 fv6 <- function(v) if(!is.null(v)&&length(v)==1&&!is.na(v)) formatC(v,4,format="f") else "N/A"
-                                hdr6  <- sprintf("%-10s %5s %7s %7s %7s %7s", "Var","n","Cp","Cpk","Pp","Ppk")
+                                hdr6  <- sprintf("%-8s %-13s %4s %6s %6s %6s %6s", "Var","Dist.","n","Cp","Cpk","Pp","Ppk")
                                 rows6 <- sapply(results, function(ri)
-                                    sprintf("%-10s %5d %7s %7s %7s %7s",
-                                        substr(ri$varlab,1,10), ri$n,
+                                    sprintf("%-8s %-13s %4d %6s %6s %6s %6s",
+                                        substr(ri$varlab,1,8), substr(gsub(" ", "", sub("^Box-Cox.*", "Box-Cox", sub("^Empirical.*", "Empirical", pc_basis_label(ri)))),1,13), ri$n,
                                         fv6(ri$cp), fv6(ri$cpk), fv6(ri$pp), fv6(ri$ppk)))
                                 all_txt <- c(hdr6, rep("",1), rows6)
                                 if (!is.null(lsl)||!is.null(usl)) all_txt <- c(all_txt, "",
@@ -4584,8 +5939,8 @@ processcapability <- function(
                                     )), collapse=" | "))
                                 text(0.05, seq(0.90, max(0.05, 0.90-(length(all_txt)-1)*0.085),
                                               l=length(all_txt)),
-                                     all_txt, adj=c(0,0.5), cex=0.72, family="mono",
-                                     col=c("#2C3E50",rep("#444",length(all_txt)-1)),
+                                     all_txt, adj=c(0,0.5), cex=0.62, family="mono",
+                                     col=c("#2C3E50",rep("#444444",length(all_txt)-1)),
                                      font=c(2,rep(1,length(all_txt)-1)))
 
                                 mtext("Capability Overview — All Variables",
@@ -4622,20 +5977,22 @@ processcapability <- function(
                     {
                         xl_h2 <- range(c(unlist(lapply(results,`[[`,"data")),lsl,usl),na.rm=TRUE)
                         xl_h2 <- xl_h2 + diff(xl_h2)*0.18*c(-1,1)
-                        bin_h2 <- diff(xl_h2)/max(5L,min(40L,ceiling(sqrt(n1))))
+                        # shared bin edges, placed exactly on the spec limits
+                        brks_h2 <- pc_hist(unlist(lapply(results,`[[`,"data")), lsl, usl,
+                                           max(5L,min(40L,ceiling(sqrt(n1)))))$breaks
+                        bin_h2  <- diff(brks_h2[1:2])
                         p_hist <- plot_ly()
                         for (vi in seq_along(results)) {
                             ri <- results[[vi]]
                             xk2 <- seq(xl_h2[1], xl_h2[2], l=300)
-                            # Pre-compute density histogram (avoids add_histogram histnorm/xbins warnings)
-                            brks_h2 <- seq(xl_h2[1], xl_h2[2], by=bin_h2)
-                            hh2 <- hist(ri$data, breaks=brks_h2, plot=FALSE)
+                            hh2 <- pc_hist(ri$data, lsl, usl, breaks=brks_h2)
                             p_hist <- add_bars(p_hist,
                                 x=hh2$mids, y=hh2$density, name=ri$varlab,
                                 opacity=0.55, showlegend=TRUE, width=bin_h2*0.95,
                                 marker=list(color=pcol(vi),line=list(color="white",width=0.4)))
-                            p_hist <- add_trace(p_hist, x=xk2, y=dnorm(xk2,ri$xbar,ri$s),
-                                type="scatter", mode="lines", name=paste0(ri$varlab," fit"),
+                            yk2 <- if (pc_is_nn(ri)) pc_curves(ri, xk2)[[1]]$y else dnorm(xk2,ri$xbar,ri$s)
+                            p_hist <- add_trace(p_hist, x=xk2, y=yk2,
+                                type="scatter", mode="lines", name=paste0(ri$varlab," fit (", pc_basis_label(ri), ")"),
                                 showlegend=FALSE, line=list(color=pcol(vi),width=2.5))
                         }
                         sh_h2 <- Filter(Negate(is.null), list(
@@ -5015,6 +6372,92 @@ processcapability <- function(
                             plt_div(p_box2,"plt_box",420,"Box Plot — All Variables", has_spec_limits=has_specs))
                     }
 
+                    # ── Chart 4d: non-normal capability (DISTRIBUTION keyword) ──
+                    for (vin in seq_along(results)) {
+                        ni <- results[[vin]]$nn_info
+                        if (is.null(ni) || !(ch_capability || ch_histogram)) next
+                        tryCatch({
+                            xl <- range(c(ni$x, ni$lsl, ni$usl, ni$q), na.rm=TRUE); xl <- xl + diff(xl)*0.05*c(-1,1)
+                            xs <- seq(xl[1], xl[2], length.out=300); ys <- pc_nn_density(ni, xs)
+                            p_nn <- plot_ly()
+                            hh_nn <- pc_hist(ni$x, ni$lsl, ni$usl, max(8, min(40, ceiling(sqrt(ni$n)))))
+                            p_nn <- add_bars(p_nn, x=hh_nn$mids, y=hh_nn$density, name="Data",
+                                             width=diff(hh_nn$breaks[1:2])*0.97,
+                                             marker=list(color="#AED6F1", line=list(color="white", width=1)), inherit=FALSE)
+                            p_nn <- add_trace(p_nn, x=xs, y=ys, type="scatter", mode="lines", name=ni$label,
+                                              line=list(color="#2C3E50", width=2), inherit=FALSE)
+                            sh_nn <- Filter(Negate(is.null), list(
+                                if (!is.null(ni$lsl)) list(type="line",x0=ni$lsl,x1=ni$lsl,y0=0,y1=1,yref="paper",name="spec_limit",line=list(color="#E74C3C",width=2,dash="dash")),
+                                if (!is.null(ni$usl)) list(type="line",x0=ni$usl,x1=ni$usl,y0=0,y1=1,yref="paper",name="spec_limit",line=list(color="#E74C3C",width=2,dash="dash")),
+                                list(type="line",x0=ni$q[1],x1=ni$q[1],y0=0,y1=1,yref="paper",line=list(color="#7F8C8D",width=1.5,dash="dot")),
+                                list(type="line",x0=ni$q[3],x1=ni$q[3],y0=0,y1=1,yref="paper",line=list(color="#7F8C8D",width=1.5,dash="dot"))))
+                            p_nn <- layout(p_nn, title=list(text=sprintf("Non-Normal Capability (%s) — %s<br><sup>Pp = %s   Ppk = %s   Expected PPM = %.1f</sup>",
+                                                ni$label, results[[vin]]$varlab, if (is.finite(ni$pp)) sprintf("%.3f", ni$pp) else "N/A", sprintf("%.3f", ni$ppk), ni$exp[3]), font=list(size=15)),
+                                           xaxis=list(title=results[[vin]]$varlab, range=xl), yaxis=list(title="Density"), shapes=sh_nn, bargap=0.02,
+                                           legend=list(orientation="h", y=-0.2), paper_bgcolor="white", plot_bgcolor="#FAFAFA", margin=list(l=60,r=40,t=80,b=90))
+                            plt_divs <- c(plt_divs, plt_div(p_nn, paste0("plt_nonnormal_", vin), 440,
+                                          paste0("Non-Normal Capability (", ni$label, ") — ", results[[vin]]$varlab), has_spec_limits=TRUE))
+                        }, error=function(e) warns$warn(gtxtf("Non-normal chart (HTML) error (%s): %s", results[[vin]]$varlab, conditionMessage(e))))
+                    }
+
+                    # ── Chart 4c: group-based charts (only when GROUPVAR is set) ──
+                    for (vig in seq_along(results)) {
+                        rg <- results[[vig]]
+                        if (is.null(rg$groups)) next
+                        tryCatch({
+                            okg <- !is.na(rg$groups); gl <- unique(as.character(rg$groups[okg]))
+                            if (ch_boxplot && length(gl) >= 2 && length(gl) <= 30) {
+                                xd <- rg$data[okg]; gg <- as.character(rg$groups[okg])
+                                p_bg <- plot_ly()
+                                for (li in seq_along(gl))
+                                    p_bg <- add_trace(p_bg, y=xd[gg == gl[li]], type="box", name=gl[li], boxmean=TRUE,
+                                        marker=list(color=pcol(li), size=4, outliercolor="#E74C3C"),
+                                        fillcolor=paste0(substr(pcol(li),1,7),"55"), line=list(color=pcol(li), width=1.2))
+                                sh_bg <- Filter(Negate(is.null), list(
+                                    if (!is.null(lsl)) list(type="line",x0=0,x1=1,xref="paper",y0=lsl,y1=lsl,yref="y",name="spec_limit",line=list(color="#E74C3C",width=2,dash="dash")),
+                                    if (!is.null(usl)) list(type="line",x0=0,x1=1,xref="paper",y0=usl,y1=usl,yref="y",name="spec_limit",line=list(color="#E74C3C",width=2,dash="dash"))))
+                                p_bg <- layout(p_bg, title=list(text=paste0("Box Plot by ", as.character(groupvar), " — ", rg$varlab), font=list(size=15)),
+                                    yaxis=list(title="Value"), xaxis=list(title=as.character(groupvar)), shapes=sh_bg,
+                                    legend=list(orientation="h", y=-0.2, font=list(size=10)),
+                                    paper_bgcolor="white", plot_bgcolor="#FAFAFA", margin=list(l=60,r=40,t=60,b=95))
+                                plt_divs <- c(plt_divs, plt_div(p_bg, paste0("plt_boxgrp_", vig), 420,
+                                    paste0("Box Plot by ", as.character(groupvar), " — ", rg$varlab), has_spec_limits=has_specs))
+                            }
+                            xi <- rg$xbar_info
+                            if (ch_imr && !is.null(xi)) {
+                                sg <- xi$sg; k <- nrow(sg); lab <- sg$group
+                                dn <- if (xi$type == "R") "Range" else "Std Dev"
+                                stepl <- function(y) list(x=c(rbind(seq_len(k)-0.5, seq_len(k)+0.5)), y=rep(y, each=2))
+                                mk <- function(y, st, ooc, col, cl, ucl, lcl, ttl, ylab) {
+                                    # each trace built independently (inherit=FALSE): the step
+                                    # lines have 2k points and must not inherit the k-point text
+                                    u <- stepl(ucl); l <- stepl(lcl); cc <- stepl(cl)
+                                    p <- plot_ly()
+                                    p <- add_trace(p, x=seq_len(k), y=y, type="scatter", mode="lines+markers", name=ylab,
+                                                   text=lab, hovertemplate="%{text}: %{y:.4f}<extra></extra>",
+                                                   line=list(color=col), marker=list(color=col, size=7), inherit=FALSE)
+                                    p <- add_trace(p, x=cc$x, y=cc$y, type="scatter", mode="lines", name="CL", line=list(color="#27AE60", width=2), hoverinfo="skip", inherit=FALSE)
+                                    p <- add_trace(p, x=u$x, y=u$y, type="scatter", mode="lines", name="UCL [ctrl_limit]", line=list(color="#E74C3C", width=2, dash="dash"), hoverinfo="skip", inherit=FALSE)
+                                    p <- add_trace(p, x=l$x, y=l$y, type="scatter", mode="lines", name="LCL [ctrl_limit]", line=list(color="#E74C3C", width=2, dash="dash"), hoverinfo="skip", inherit=FALSE)
+                                    if (length(ooc)) p <- add_trace(p, x=ooc, y=y[ooc], type="scatter", mode="markers", name="Out of control",
+                                                                    marker=list(color="#E74C3C", size=13, symbol="circle-open", line=list(width=2)), inherit=FALSE)
+                                    layout(p, title=list(text=ttl, font=list(size=15)), yaxis=list(title=ylab),
+                                           xaxis=list(title=as.character(groupvar), tickmode="array", tickvals=seq_len(k), ticktext=lab),
+                                           legend=list(orientation="h", y=-0.25, font=list(size=10)),
+                                           paper_bgcolor="white", plot_bgcolor="#FAFAFA", margin=list(l=60,r=40,t=60,b=95))
+                                }
+                                p_x <- mk(sg$mean, NULL, xi$x_ooc, "#2980B9", rep(xi$grand, k), xi$x_ucl, xi$x_lcl,
+                                          paste0("Xbar Chart (subgroups: ", as.character(groupvar), ") — ", rg$varlab), "Subgroup Mean")
+                                p_d <- mk(xi$stat, NULL, xi$d_ooc, "#E67E22", xi$cl, xi$ucl, xi$lcl,
+                                          paste0(if (xi$type == "R") "R Chart" else "S Chart", " (subgroups: ", as.character(groupvar), ") — ", rg$varlab),
+                                          paste("Subgroup", dn))
+                                plt_divs <- c(plt_divs,
+                                    plt_div(p_x, paste0("plt_xbar_", vig), 420, paste0("Xbar Chart — ", rg$varlab), has_ctrl_limits=TRUE),
+                                    plt_div(p_d, paste0("plt_xdisp_", vig), 380, paste0(if (xi$type == "R") "R" else "S", " Chart — ", rg$varlab), has_ctrl_limits=TRUE))
+                            }
+                        }, error=function(e) warns$warn(gtxtf("Group chart (HTML) error (%s): %s", rg$varlab, e$message)))
+                    }
+
                     # ── Chart 5: I-MR per variable ────────────────────────────
                     for (vi6 in seq_along(results)) {
                         rv6 <- results[[vi6]]
@@ -5331,22 +6774,20 @@ processcapability <- function(
                             xl_h <- range(c(dat_h,lsl,usl),na.rm=TRUE)
                             xl_h <- xl_h + diff(xl_h)*0.18*c(-1,1)
                             xseq_h <- seq(xl_h[1],xl_h[2],length.out=500)
-                            bin_h  <- diff(xl_h)/max(8L,min(30L,ceiling(sqrt(n_h)*1.5)))
+                            nn_h   <- pc_is_nn(ri_h); blab_h <- pc_basis_label(ri_h)
 
                             p_cap_h <- plot_ly()
-                            # Pre-compute density histogram (avoids add_histogram histnorm/xbins warnings)
-                            brks_cap <- seq(xl_h[1], xl_h[2], by=bin_h)
-                            hh_cap   <- hist(dat_h, breaks=brks_cap, plot=FALSE)
+                            # Histogram with bin edges exactly on LSL/USL: no bar straddles a
+                            # limit, and values equal to a limit are drawn inside the specs
+                            hh_cap   <- pc_hist(dat_h, lsl, usl, max(8L,min(30L,ceiling(sqrt(n_h)*1.5))))
+                            bin_h    <- diff(hh_cap$breaks[1:2])
                             p_cap_h <- add_bars(p_cap_h,
                                 x=hh_cap$mids, y=hh_cap$density, name="Data", opacity=0.65,
                                 width=bin_h*0.95,
                                 marker=list(color="#AED6F1",line=list(color="white",width=0.5)))
-                            p_cap_h <- add_trace(p_cap_h, x=xseq_h,
-                                y=dnorm(xseq_h,xb_h,sw_h), type="scatter", mode="lines",
-                                name="Within (Potential)", line=list(color="#2C3E50",width=2.5))
-                            p_cap_h <- add_trace(p_cap_h, x=xseq_h,
-                                y=dnorm(xseq_h,xb_h,so_h), type="scatter", mode="lines",
-                                name="Overall", line=list(color="#E74C3C",width=2.5,dash="dash"))
+                            for (cv in pc_curves(ri_h, xseq_h))
+                                p_cap_h <- add_trace(p_cap_h, x=xseq_h, y=cv$y, type="scatter", mode="lines",
+                                    name=cv$name, line=list(color=cv$col, width=2.5, dash=cv$dash))
 
                             sh_cap2 <- Filter(Negate(is.null), list(
                                 if(!is.null(lsl)) list(type="line",x0=lsl,x1=lsl,y0=0,y1=1,
@@ -5379,14 +6820,13 @@ processcapability <- function(
                             grade_col <- switch(grade_h,"Excellent"="#27AE60","Capable"="#2980B9",
                                                 "Marginal"="#E67E22","#E74C3C")
 
-                            sw_p_h <- tryCatch(
-                                shapiro.test(if(n_h>5000) sample(dat_h,5000) else dat_h)$p.value,
-                                error=function(e) NA)
+                            fs_h   <- pc_fit_summary(ri_h, dist_alpha_val)
+                            sw_p_h <- fs_h$p
 
                             # ── Clean plotly histogram (no annotation blob) ──────
                             p_cap_h <- layout(p_cap_h,
                                 title=list(
-                                    text=paste0("<b>Capability Report — ",ri_h$varlab,"</b>"),
+                                    text=paste0("<b>Capability Report", pc_basis_suffix(ri_h), " — ",ri_h$varlab,"</b>"),
                                     font=list(size=13,color="#2C3E50")),
                                 xaxis=list(title="Value",range=xl_h,tickfont=list(size=10)),
                                 yaxis=list(title="Density",tickfont=list(size=10)),
@@ -5398,43 +6838,35 @@ processcapability <- function(
                                 margin=list(l=55,r=20,t=45,b=70))
 
                             # ── PPM data for bottom table ─────────────────────
-                            ppm_below  <- if(!is.null(ri_h$ppm_below)&&!is.na(ri_h$ppm_below))
-                                              sprintf("%.1f",ri_h$ppm_below) else "—"
-                            ppm_above  <- if(!is.null(ri_h$ppm_above)&&!is.na(ri_h$ppm_above))
-                                              sprintf("%.1f",ri_h$ppm_above) else "—"
-                            ppm_tot    <- if(!is.null(ri_h$ppm_total)&&!is.na(ri_h$ppm_total))
-                                              sprintf("%.1f",ri_h$ppm_total) else "—"
-                            exp_b_ov   <- if(!is.null(lsl)&&!is.na(so_h))
-                                              sprintf("%.1f",pnorm(lsl,xb_h,so_h)*1e6) else "—"
-                            exp_a_ov   <- if(!is.null(usl)&&!is.na(so_h))
-                                              sprintf("%.1f",(1-pnorm(usl,xb_h,so_h))*1e6) else "—"
-                            exp_t_ov   <- if(!is.null(lsl)||!is.null(usl)) {
-                                              b <- if(!is.null(lsl)&&!is.na(so_h)) pnorm(lsl,xb_h,so_h) else 0
-                                              a <- if(!is.null(usl)&&!is.na(so_h)) 1-pnorm(usl,xb_h,so_h) else 0
-                                              sprintf("%.1f",(b+a)*1e6)
-                                          } else "—"
-                            exp_b_wi   <- if(!is.null(lsl)&&!is.na(sw_h))
-                                              sprintf("%.1f",pnorm(lsl,xb_h,sw_h)*1e6) else "—"
-                            exp_a_wi   <- if(!is.null(usl)&&!is.na(sw_h))
-                                              sprintf("%.1f",(1-pnorm(usl,xb_h,sw_h))*1e6) else "—"
-                            exp_t_wi   <- if(!is.null(lsl)||!is.null(usl)) {
-                                              b <- if(!is.null(lsl)&&!is.na(sw_h)) pnorm(lsl,xb_h,sw_h) else 0
-                                              a <- if(!is.null(usl)&&!is.na(sw_h)) 1-pnorm(usl,xb_h,sw_h) else 0
-                                              sprintf("%.1f",(b+a)*1e6)
-                                          } else "—"
+                            # Observed = actual share of the data outside the limits (was the
+                            # expected normal PPM in 1.0.x, which suggested out-of-spec data
+                            # that did not exist). Expected = basis distribution.
+                            ppm_h  <- pc_ppm(ri_h, lsl, usl)
+                            f1h    <- function(v) if (is.finite(v)) sprintf("%.1f", v) else "—"
+                            ppm_below <- if (!is.null(lsl)) f1h(ppm_h$obs[1]) else "—"
+                            ppm_above <- if (!is.null(usl)) f1h(ppm_h$obs[2]) else "—"
+                            ppm_tot   <- f1h(ppm_h$obs[3])
+                            exp_b_ov  <- if (!is.null(lsl)) f1h(ppm_h$ov[1]) else "—"
+                            exp_a_ov  <- if (!is.null(usl)) f1h(ppm_h$ov[2]) else "—"
+                            exp_t_ov  <- f1h(ppm_h$ov[3])
+                            exp_b_wi  <- if (!is.null(lsl)) f1h(ppm_h$wi[1]) else "—"
+                            exp_a_wi  <- if (!is.null(usl)) f1h(ppm_h$wi[2]) else "—"
+                            exp_t_wi  <- f1h(ppm_h$wi[3])
 
-                            sw_dec  <- if(!is.na(sw_p_h)) if(sw_p_h>0.05) "Normal" else "Non-normal" else "—"
-                            sw_dcol <- if(!is.na(sw_p_h)&&sw_p_h<=0.05) "#E74C3C" else "#27AE60"
+                            sw_dec  <- if (nn_h) fs_h$decision else if(!is.na(sw_p_h)) if(sw_p_h>0.05) "Normal" else "Non-normal" else "—"
+                            sw_dcol <- if (nn_h) { if (isTRUE(fs_h$ok)) "#27AE60" else "#E74C3C" }
+                                       else if(!is.na(sw_p_h)&&sw_p_h<=0.05) "#E74C3C" else "#27AE60"
 
                             # ── Normality annotation on Plotly histogram (captured by camera button) ──
+                            # (shown as a subtitle: a floating box in the plot area hid the LSL label)
                             if (!is.na(sw_p_h)) {
-                                p_cap_h <- add_annotations(p_cap_h,
-                                    x = 0.01, y = 0.99, xref = "paper", yref = "paper",
-                                    text = sprintf("S-W: p=%.4f  %s", sw_p_h, sw_dec),
-                                    showarrow = FALSE, xanchor = "left", yanchor = "top",
-                                    font = list(size = 10, color = sw_dcol),
-                                    bgcolor = "rgba(255,255,255,0.80)",
-                                    bordercolor = sw_dcol, borderwidth = 1, borderpad = 3)
+                                p_cap_h <- layout(p_cap_h, title=list(
+                                    text=paste0("<b>Capability Report", pc_basis_suffix(ri_h), " — ", ri_h$varlab, "</b>",
+                                                sprintf("<br><span style='font-size:11px;color:%s'>%s</span>", sw_dcol,
+                                                        if (nn_h) sprintf("%s fit: AD p = %.4f, %s", blab_h, sw_p_h, sw_dec)
+                                                        else sprintf("Shapiro-Wilk p = %.4f, %s", sw_p_h, sw_dec))),
+                                    font=list(size=13,color="#2C3E50")),
+                                    margin=list(t=70))
                             }
 
                             # ── HTML helper: gauge bar ────────────────────────
@@ -5477,11 +6909,10 @@ processcapability <- function(
                                 pd_row("Sigma", sprintf("%gσ", sigma_mult)),
                                 '</table></div>',
                                 '<div style="background:#EBF5FB;border:1px solid #AED6F1;border-radius:4px;padding:8px;margin-bottom:6px">',
-                                '<div style="font-size:12px;font-weight:bold;color:#2C3E50;margin-bottom:4px;border-bottom:1px solid #AED6F1;padding-bottom:3px">Normality (Shapiro-Wilk)</div>',
+                                sprintf('<div style="font-size:12px;font-weight:bold;color:#2C3E50;margin-bottom:4px;border-bottom:1px solid #AED6F1;padding-bottom:3px">%s</div>',
+                                        if (nn_h) paste0("Distribution: ", blab_h) else fs_h$test),
                                 '<table style="width:100%;border-collapse:collapse">',
-                                pd_row("W statistic", if(!is.na(sw_p_h)) {
-                                    ww <- tryCatch(shapiro.test(if(n_h>5000) sample(dat_h,5000) else dat_h)$statistic, error=function(e) NA)
-                                    if(!is.na(ww)) formatC(ww,4,format="f") else "—"} else "—"),
+                                pd_row(fs_h$stat_lab, if (is.finite(fs_h$stat)) formatC(fs_h$stat,4,format="f") else "—"),
                                 pd_row("p-value", if(!is.na(sw_p_h)) sprintf('<span style="color:%s">%.4f</span>',sw_dcol,sw_p_h) else "—"),
                                 pd_row("Decision", sprintf('<span style="color:%s;font-weight:bold">%s</span>',sw_dcol,sw_dec)),
                                 '</table></div>',
@@ -5496,7 +6927,8 @@ processcapability <- function(
                             # ── Right panel: Gauge bars ───────────────────────
                             right_html <- paste0(
                                 '<div style="border:1px solid #D5EEF8;border-radius:4px;padding:6px;margin-bottom:6px">',
-                                '<div style="font-size:11px;font-weight:bold;color:#2C3E50;margin-bottom:3px;border-bottom:1px solid #D5EEF8;padding-bottom:2px">Overall Cap.</div>',
+                                sprintf('<div style="font-size:11px;font-weight:bold;color:#2C3E50;margin-bottom:3px;border-bottom:1px solid #D5EEF8;padding-bottom:2px">%s</div>',
+                                        if (nn_h) paste0("Overall Cap. (", blab_h, ")") else "Overall Cap."),
                                 '<table style="width:100%;border-collapse:collapse">',
                                 gauge_bar("Pp",   pp_h),
                                 gauge_bar("PPL",  ppl_h),
@@ -5506,17 +6938,18 @@ processcapability <- function(
                                 '</table></div>',
                                 '<div style="border:1px solid #D5EEF8;border-radius:4px;padding:6px">',
                                 '<div style="font-size:11px;font-weight:bold;color:#2C3E50;margin-bottom:3px;border-bottom:1px solid #D5EEF8;padding-bottom:2px">Within Cap.</div>',
+                                if (nn_h && all(is.na(c(cp_h, cpk_h))))
+                                    sprintf('<div style="font-size:10px;color:#888;padding:6px 2px">Not defined for a fitted %s distribution (overall capability only).</div>', blab_h)
+                                else paste0(
                                 '<table style="width:100%;border-collapse:collapse">',
                                 gauge_bar("Cp",   cp_h),
                                 gauge_bar("CPL",  cpl_h),
                                 gauge_bar("CPU",  cpu_h),
                                 gauge_bar("Cpk",  cpk_h),
-                                '</table>',
-                                if(!is.na(cpk_h)) {
+                                '</table>'),
+                                if(!is.na(cpk_h) && !is.null(ri_h$ci_cpk) && length(ri_h$ci_cpk) == 2) {
                                     ci_pct_h <- if (!is.null(conf) && is.finite(conf) && conf > 0 && conf < 1) conf*100 else 95
-                                    z_ci_h   <- qnorm(1 - (1 - ci_pct_h/100)/2)
-                                    ci_lo <- cpk_h - z_ci_h * sqrt(1/(9*n_h)+cpk_h^2/(2*(n_h-1)))
-                                    ci_hi <- cpk_h + z_ci_h * sqrt(1/(9*n_h)+cpk_h^2/(2*(n_h-1)))
+                                    ci_lo <- ri_h$ci_cpk[1]; ci_hi <- ri_h$ci_cpk[2]   # same as the pivot table
                                     sprintf('<div style="font-size:10px;color:#888;margin-top:4px">Cpk %g%% CI: [%.2f, %.2f]</div>', ci_pct_h, ci_lo, ci_hi)
                                 } else "",
                                 '</div>')
@@ -5524,14 +6957,15 @@ processcapability <- function(
                             # ── Numeric within-sigma PPM (for Yield and Sigma Level columns)
                             # Mirrors the R graphics footer: z_lt derived from within-based PPM,
                             # not from Ppk*3 which would use s_total (overall sigma).
-                            wi_ppm_num <- {
+                            wi_ppm_num <- if (nn_h) ppm_h$wi[3] else {
                                 b <- if (!is.null(lsl) && is.finite(sw_h) && sw_h > 0) pnorm(lsl, xb_h, sw_h) else 0
                                 a <- if (!is.null(usl) && is.finite(sw_h) && sw_h > 0) 1 - pnorm(usl, xb_h, sw_h) else 0
                                 (b + a) * 1e6
                             }
-                            z_lt_wi_num <- if (is.finite(wi_ppm_num) && wi_ppm_num > 0 && wi_ppm_num < 1e6)
+                            ov_ppm_num <- ppm_h$ov[3]
+                            z_st_wi_num <- if (is.finite(wi_ppm_num) && wi_ppm_num > 0 && wi_ppm_num < 1e6)
                                                -qnorm(wi_ppm_num / 1e6) else NA_real_
-                            z_st_wi_num <- if (!is.na(z_lt_wi_num)) z_lt_wi_num + 1.5 else NA_real_
+                            z_lt_wi_num <- if (!is.na(z_st_wi_num)) z_st_wi_num - 1.5 else NA_real_
 
                             # ── Bottom: PPM performance table ─────────────────
                             th_s <- 'style="background:#34495E;color:white;font-size:11px;padding:5px 8px;text-align:center"'
@@ -5542,11 +6976,11 @@ processcapability <- function(
                                 '<thead><tr>',
                                 sprintf('<th %s style="background:#34495E;color:white;font-size:11px;padding:5px 8px;text-align:left">Metric</th>',th_s),
                                 sprintf('<th %s>Observed</th>',th_s),
-                                sprintf('<th %s>Exp. (Overall)</th>',th_s),
+                                sprintf('<th %s>%s</th>',th_s, if (nn_h) paste0("Exp. (", blab_h, ")") else "Exp. (Overall)"),
                                 sprintf('<th %s>Exp. (Within)</th>',th_s),
                                 sprintf('<th %s>DPMO</th>',th_s),
-                                sprintf('<th %s>Yield %%</th>',th_s),
-                                sprintf('<th %s>Sigma Level (Within)</th>',th_s),
+                                sprintf('<th %s>Yield %% (Overall)</th>',th_s),
+                                sprintf('<th %s>Z.Bench</th>',th_s),
                                 '</tr></thead><tbody>',
                                 sprintf('<tr><td %s>PPM &lt; LSL</td><td %s>%s</td><td %s>%s</td><td %s>%s</td><td %s>—</td><td %s>—</td><td %s>—</td></tr>',
                                     td_s, td_s,ppm_below, td_s,exp_b_ov, td_s,exp_b_wi, td_s, td_s, td_s),
@@ -5555,8 +6989,10 @@ processcapability <- function(
                                 sprintf('<tr><td %s>PPM Total</td><td %s>%s</td><td %s>%s</td><td %s>%s</td><td %s>%s</td><td %s>%s</td><td %s>%s</td></tr>',
                                     td_b, td_b,ppm_tot, td_b,exp_t_ov, td_b,exp_t_wi,
                                     td_b, if(!is.null(ri_h$ppm_total)&&!is.na(ri_h$ppm_total)) sprintf("%.1f",ri_h$ppm_total) else "—",
-                                    td_b, if (is.finite(wi_ppm_num) && wi_ppm_num >= 0 && wi_ppm_num < 1e6) sprintf("%.4f%%", (1-wi_ppm_num/1e6)*100) else "—",
-                                    td_b, if (!is.na(z_st_wi_num)) sprintf("Z_st = %.2f  Z_lt = %.2f", z_st_wi_num, z_lt_wi_num) else "—"),
+                                    td_b, if (is.finite(ov_ppm_num) && ov_ppm_num >= 0 && ov_ppm_num < 1e6) sprintf("%.4f%%", (1-ov_ppm_num/1e6)*100) else "—",
+                                    td_b, { zz <- c(if (!is.na(z_st_wi_num)) sprintf("Z.Bench within = %.2f", z_st_wi_num),
+                                                   if (is.finite(ov_ppm_num) && ov_ppm_num > 0 && ov_ppm_num < 1e6) sprintf("overall = %.2f", -qnorm(ov_ppm_num/1e6)))
+                                            if (length(zz)) paste(zz, collapse = "  ") else "—" }),
                                 '</tbody></table>')
 
                             # ── Assemble full standard SPC-style card ──────────────
@@ -5583,18 +7019,18 @@ processcapability <- function(
                                         # Panel 1: Histogram + density
                                         par(mar=c(4,4,2,1))
                                         xseq_s <- seq(xl_h[1],xl_h[2],l=400)
-                                        hist(dat_h, freq=FALSE, breaks="Sturges",
+                                        crv_s  <- pc_curves(ri_h, xseq_s)
+                                        plot(hh_cap, freq=FALSE,
                                              col="#AED6F1", border="white",
-                                             xlim=xl_h, ylim=c(0,max(dnorm(xseq_s,xb_h,min(sw_h,so_h)))*1.3),
-                                             xlab="Value", main="Capability Distribution",
+                                             xlim=xl_h, ylim=c(0,max(c(hh_cap$density, unlist(lapply(crv_s, `[[`, "y"))), na.rm=TRUE)*1.2),
+                                             xlab="Value", main=paste0("Capability Distribution", pc_basis_suffix(ri_h)),
                                              cex.lab=0.9, cex.axis=0.8)
-                                        lines(xseq_s, dnorm(xseq_s,xb_h,sw_h), col="#2C3E50", lwd=2.5)
-                                        lines(xseq_s, dnorm(xseq_s,xb_h,so_h), col="#E74C3C", lwd=2.5, lty=2)
+                                        for (cv in rev(crv_s)) lines(xseq_s, cv$y, col=cv$col, lwd=2.5, lty=cv$lty)
                                         if(!is.null(lsl))    abline(v=lsl,    col="#E74C3C", lwd=2, lty=2)
                                         if(!is.null(usl))    abline(v=usl,    col="#E74C3C", lwd=2, lty=2)
                                         if(!is.null(target)) abline(v=target, col="#27AE60", lwd=1.5, lty=3)
-                                        legend("topright", c("Within","Overall"),
-                                               col=c("#2C3E50","#E74C3C"), lwd=2, lty=c(1,2),
+                                        legend("topright", sapply(crv_s, `[[`, "name"),
+                                               col=sapply(crv_s, `[[`, "col"), lwd=2, lty=sapply(crv_s, `[[`, "lty"),
                                                cex=0.75, bty="n")
                                         grid(col="grey92", lty=1)
 
@@ -5613,12 +7049,13 @@ processcapability <- function(
                                             sprintf("SD(wi): %.5f", sw_h),
                                             sprintf("Sigma:  %g", sigma_mult),
                                             "",
-                                            "Normality (S-W)",
-                                            sprintf("p = %.4f  %s", if(!is.na(sw_p_h)) sw_p_h else 0, sw_dec)
+                                            if (nn_h) paste0("Fit: ", blab_h) else "Normality (S-W)",
+                                            if (nn_h) sprintf("AD p = %s  %s", if (is.finite(sw_p_h)) sprintf("%.4f", sw_p_h) else "—", sw_dec)
+                                            else sprintf("p = %.4f  %s", if(!is.na(sw_p_h)) sw_p_h else 0, sw_dec)
                                         )
                                         text(0.05, seq(0.95, 0.05, l=length(pd_items)),
                                              pd_items, adj=c(0,1), cex=0.75,
-                                             col=c("#2C3E50",rep("#444",length(pd_items)-1)),
+                                             col=c("#2C3E50",rep("#444444",length(pd_items)-1)),
                                              font=c(2,rep(1,length(pd_items)-1)))
 
                                         # Panel 3: Grade box
@@ -5637,7 +7074,7 @@ processcapability <- function(
                                         par(mar=c(1,1,2,1))
                                         plot.new()
                                         rect(0,0,1,1, col="#F8F9FA", border="#D5EEF8")
-                                        idx4 <- c("Overall Cap.",
+                                        idx4 <- c(if (nn_h) paste0("Overall (", blab_h, ")") else "Overall Cap.",
                                                   sprintf("Pp  = %s", fh(pp_h)),
                                                   sprintf("PPL = %s", fh(ppl_h)),
                                                   sprintf("PPU = %s", fh(ppu_h)),
@@ -5652,7 +7089,9 @@ processcapability <- function(
                                         par(mar=c(1,1,2,1))
                                         plot.new()
                                         rect(0,0,1,1, col="#F8F9FA", border="#D5EEF8")
-                                        idx5 <- c("Within Cap.",
+                                        idx5 <- if (nn_h && all(is.na(c(cp_h, cpk_h))))
+                                                    c("Within Cap.", "Not defined for a", paste0("fitted ", blab_h), "distribution")
+                                                else c("Within Cap.",
                                                   sprintf("Cp  = %s", fh(cp_h)),
                                                   sprintf("CPL = %s", fh(cpl_h)),
                                                   sprintf("CPU = %s", fh(cpu_h)),
@@ -5668,7 +7107,8 @@ processcapability <- function(
                                         rect(0,0,1,1, col="#2C3E50", border=NA)
                                         title(main="PPM Performance", col.main="white",
                                               cex.main=0.88, font.main=2, line=0.4)
-                                        cols6  <- c("Metric","Observed","Exp.(Overall)","Exp.(Within)","DPMO","Yield %","Sigma Level (Wi)")
+                                        cols6  <- if (nn_h) c("Metric","Observed","Exp.(Fitted)","Exp.(Within)","DPMO","Yield % (Ov)","Z.Bench")
+                                                  else c("Metric","Observed","Exp.(Overall)","Exp.(Within)","DPMO","Yield % (Ov)","Z.Bench")
                                         xpos   <- c(0.01, 0.16, 0.32, 0.48, 0.63, 0.75, 0.87)
                                         # header
                                         for (ci in seq_along(cols6))
@@ -5680,11 +7120,12 @@ processcapability <- function(
                                             c("PPM < LSL", ppm_below, exp_b_ov, exp_b_wi, "—", "—", "—"),
                                             c("PPM > USL", ppm_above, exp_a_ov, exp_a_wi, "—", "—", "—"),
                                             c("PPM Total", ppm_tot,   exp_t_ov, exp_t_wi,
-                                              ppm_tot,
-                                              if (is.finite(wi_ppm_num) && wi_ppm_num >= 0 && wi_ppm_num < 1e6)
-                                                  sprintf("%.4f%%",(1-wi_ppm_num/1e6)*100) else "—",
-                                              if (!is.na(z_st_wi_num))
-                                                  sprintf("Z_st=%.2f Z_lt=%.2f",z_st_wi_num,z_lt_wi_num) else "—"))
+                                              exp_t_ov,
+                                              if (is.finite(ov_ppm_num) && ov_ppm_num >= 0 && ov_ppm_num < 1e6)
+                                                  sprintf("%.4f%%",(1-ov_ppm_num/1e6)*100) else "—",
+                                              { zz <- c(if (!is.na(z_st_wi_num)) sprintf("Zb wi=%.2f", z_st_wi_num),
+                                                        if (is.finite(ov_ppm_num) && ov_ppm_num > 0 && ov_ppm_num < 1e6) sprintf("ov=%.2f", -qnorm(ov_ppm_num/1e6)))
+                                                if (length(zz)) paste(zz, collapse = " ") else "—" }))
                                         row_ys <- c(0.52, 0.34, 0.16)
                                         for (ri2 in seq_along(rows_p)) {
                                             row_col <- if(ri2==3) "white" else "#CCCCCC"
@@ -5696,12 +7137,12 @@ processcapability <- function(
                                         }
 
                                         # Overall title
-                                        mtext(paste0("Process Capability Analysis — ",ri_h$varlab,
+                                        mtext(paste0("Process Capability Analysis", pc_basis_suffix(ri_h), " — ",ri_h$varlab,
                                                      "   [", grade_h, "]"),
                                               outer=TRUE, cex=1.05, font=2, col="#2C3E50", line=2.5)
                                         mtext(sprintf("n=%d  |  Mean=%.4f  |  SD(ov)=%.5f  |  Cpk=%s  |  Ppk=%s",
                                                       n_h, xb_h, so_h, fh(cpk_h), fh(ppk_h)),
-                                              outer=TRUE, cex=0.8, col="#555", line=0.8)
+                                              outer=TRUE, cex=0.8, col="#555555", line=0.8)
                                     }, error=function(e) NULL)
                                     dev.off()
                                     tryCatch(file.remove(tmpf_cap), error=function(e) NULL)
@@ -5715,7 +7156,7 @@ processcapability <- function(
                                 # Header bar
                                 '<div style="background:#2C3E50;color:white;padding:10px 16px;border-radius:4px 4px 0 0;margin:-1px -1px 0 -1px">',
                                 '<table style="width:100%;border-collapse:collapse"><tr>',
-                                sprintf('<td><div style="font-size:15px;font-weight:bold">Process Capability Analysis &mdash; %s</div>',ri_h$varlab),
+                                sprintf('<td><div style="font-size:15px;font-weight:bold">Process Capability Analysis%s &mdash; %s</div>', pc_basis_suffix(ri_h), ri_h$varlab),
                                 sprintf('<div style="font-size:11px;opacity:0.75;margin-top:3px">%s  |  n = %d  |  Date: %s</div></td>',
                                     if(!is.null(preparedby)&&nchar(preparedby)>0) paste0("Prepared by: ",preparedby) else "",
                                     n_h, format(Sys.Date(),"%d %b %Y")),
@@ -5750,62 +7191,12 @@ processcapability <- function(
                                         plt_div_fn = plt_div,
                                         out_env    = da_env,
                                         sigma_mult = sigma_mult,
-                                        sigma_half = sigma_half)
+                                        sigma_half = sigma_half,
+                                        unbias     = use_unbias)
                                     if (!is.null(da_sec) && nchar(da_sec) > 0)
                                         plt_divs <<- c(plt_divs, da_sec)
-                                    # Output distribution-based capability as SPSS pivot table
-                                    if (exists("cap_table", envir=da_env, inherits=FALSE)) {
-                                        ct <- da_env$cap_table
-                                        tryCatch({
-                                            spsspivottable.Display(
-                                                ct,
-                                                title = paste0("Distribution-Based Capability: ", ri_h$varlab),
-                                                templateName = "DISTCAPABILITY",
-                                                outline      = "Distribution Advisor",
-                                                rowdim       = "Method",
-                                                coldim       = "Measure")
-                                        }, error=function(e2) invisible(NULL))
-                                    }
-                                    # ── Full Distribution Rankings SPSS table ──────────────
-                                    if (exists("dist_rankings", envir=da_env, inherits=FALSE)) {
-                                        tryCatch({
-                                            dr      <- da_env$dist_rankings
-                                            d_alpha <- if (exists("dist_alpha", envir=da_env, inherits=FALSE)) da_env$dist_alpha else 0.05
-                                            n_fits  <- length(dr)
-                                            fmt_p_dr <- function(p) {
-                                                if (is.na(p) || !is.finite(p)) return("—")
-                                                sprintf("%.4f", p)
-                                            }
-                                            rank_tbl <- data.frame(
-                                                Rank         = seq_len(n_fits),
-                                                Distribution = sapply(dr, function(f) f$name),
-                                                Params       = sapply(dr, function(f) f$nparams),
-                                                `AD Stat`    = sapply(dr, function(f)
-                                                                   if (is.na(f$ad)) "—" else sprintf("%.4f", f$ad)),
-                                                `AD p-value` = sapply(dr, function(f) fmt_p_dr(f$ad_p)),
-                                                `Pass/Fail`  = sapply(dr, function(f)
-                                                                   if (is.na(f$ad_p)) "—"
-                                                                   else if (f$ad_p >= d_alpha) "Pass" else "Fail"),
-                                                AIC          = sapply(dr, function(f) sprintf("%.1f", f$aic)),
-                                                BIC          = sapply(dr, function(f) sprintf("%.1f", f$bic)),
-                                                `PP R²`      = sapply(dr, function(f)
-                                                                   if (is.na(f$pp_r2)) "—" else sprintf("%.4f", f$pp_r2)),
-                                                `Fitted Parameters` = sapply(dr, function(f) da_fmt_params(f)),
-                                                stringsAsFactors = FALSE, check.names = FALSE
-                                            )
-                                            # Mark best fit
-                                            rank_tbl$Rank[1] <- paste0(rank_tbl$Rank[1], " (Best)")
-                                            spsspivottable.Display(
-                                                rank_tbl,
-                                                title        = paste0("Full Distribution Rankings — ", ri_h$varlab),
-                                                templateName = "DISTRANKING",
-                                                outline      = "Distribution Advisor",
-                                                caption      = paste0(
-                                                    "Ranked by composite score (60% AD p-value + 40% AIC rank).  ",
-                                                    "AD p-values: Stephens (1974) asymptotic approximation with finite-n correction.  ",
-                                                    sprintf("alpha = %.2f  |  n = %d", d_alpha, length(da_dat_arg[is.finite(da_dat_arg)]))))
-                                        }, error=function(e3) invisible(NULL))
-                                    }
+                                    pc_display_advisor(da_env, ri_h$varlab, length(da_dat_arg[is.finite(da_dat_arg)]))
+                                    .pc_adv_done[[as.character(vi_h)]] <- TRUE
                                 }, error=function(e) invisible(NULL))
                             }
                         })
@@ -5821,6 +7212,7 @@ processcapability <- function(
                         pp_s6   <- rv6s$pp;   ppk_s6 <- rv6s$ppk
                         ppt_s6  <- rv6s$ppm_total
                         vlab_s6 <- rv6s$varlab
+                        nn_s6   <- pc_is_nn(rv6s); blab_s6 <- pc_basis_label(rv6s)
 
                         xl6 <- range(c(s6_dat,lsl,usl),na.rm=TRUE)
                         xl6 <- xl6+diff(xl6)*0.12*c(-1,1)
@@ -5834,9 +7226,16 @@ processcapability <- function(
                         q25_6 <- quantile(s6_dat,.25); q75_6 <- quantile(s6_dat,.75)
                         sl6   <- (q75_6-q25_6)/(qnorm(.75)-qnorm(.25))
                         in6   <- q25_6-sl6*qnorm(.25)
+                        dq6   <- if (nn_s6) pc_curves(rv6s, xq6)[[1]]$y else dnorm(xq6, s6_xbar, s6_s)
+                        dq6[!is.finite(dq6)] <- 0
+                        # probability plot of the basis distribution (normal Q-Q when normal)
+                        pp6n  <- if (nn_s6 && !identical(rv6s$nn_info$dist, "EMPIRICAL"))
+                                     tryCatch(pc_nn_probplot(rv6s$nn_info), error=function(e) NULL) else NULL
+                        if (!is.null(pp6n)) { ok6n <- is.finite(pp6n$theo) & is.finite(pp6n$obs)
+                                              qq6 <- list(x=pp6n$theo[ok6n], y=pp6n$obs[ok6n]); sl6 <- 1; in6 <- 0 }
 
                         # Normality p-value for Q-Q annotation
-                        s6_norm_p <- tryCatch({
+                        s6_norm_p <- if (nn_s6) (rv6s$nn_info$ad_p %||% NA_real_) else tryCatch({
                             if (exists("has_nortest") && isTRUE(has_nortest) &&
                                     requireNamespace("nortest", quietly=TRUE))
                                 nortest::ad.test(s6_dat)$p.value
@@ -5844,14 +7243,15 @@ processcapability <- function(
                                 shapiro.test(s6_dat)$p.value
                             else NA_real_
                         }, error=function(e) NA_real_)
-                        s6_norm_nm  <- if (exists("has_nortest") && isTRUE(has_nortest) &&
-                                               requireNamespace("nortest", quietly=TRUE)) "AD" else "SW"
+                        s6_norm_nm  <- if (nn_s6 || (exists("has_nortest") && isTRUE(has_nortest) &&
+                                               requireNamespace("nortest", quietly=TRUE))) "AD" else "SW"
                         s6_norm_lbl <- if (!is.na(s6_norm_p))
                                            sprintf("%s p = %.4f", s6_norm_nm, s6_norm_p)
                                        else "p = N/A"
                         s6_norm_col <- if (!is.na(s6_norm_p) && s6_norm_p > 0.05) "#1E8449" else "#C0392B"
                         s6_norm_res <- if (!is.na(s6_norm_p))
-                                           if (s6_norm_p > 0.05) "  [Normal]" else "  [Non-Normal]"
+                                           (if (nn_s6) { if (s6_norm_p >= dist_alpha_val) "  [Adequate fit]" else "  [Poor fit]" }
+                                            else if (s6_norm_p > 0.05) "  [Normal]" else "  [Non-Normal]")
                                        else ""
 
                         fsi <- function(v,d=4)
@@ -5891,13 +7291,13 @@ processcapability <- function(
                             xaxis=list(title="Obs"),
                             shapes=sh_hl6,annotations=ttl("Run Chart"))
 
-                        # Panel 2: Histogram (pre-computed to avoid histnorm/xbins warnings)
-                        brks6   <- seq(xl6[1], xl6[2], by=bin6)
-                        hh6     <- hist(s6_dat, breaks=brks6, plot=FALSE)
+                        # Panel 2: Histogram (bin edges on the spec limits)
+                        hh6     <- pc_hist(s6_dat, lsl, usl, max(5L,ceiling(sqrt(s6_n))))
+                        bin6    <- diff(hh6$breaks[1:2])
                         sp6_hist <- plot_ly(x=hh6$mids, y=hh6$density, type="bar",
                             showlegend=FALSE, width=bin6*0.9,
                             marker=list(color="#AED6F1",line=list(color="white",width=0.4)))
-                        sp6_hist <- add_trace(sp6_hist,x=xq6,y=dnorm(xq6,s6_xbar,s6_s),
+                        sp6_hist <- add_trace(sp6_hist,x=xq6,y=dq6,inherit=FALSE,
                             type="scatter",mode="lines",showlegend=FALSE,
                             line=list(color="#2980B9",width=2))
                         sp6_hist <- layout(sp6_hist,
@@ -5917,7 +7317,7 @@ processcapability <- function(
                             annotations=list(list(
                                 x=0.5, y=1.0, xref="paper", yref="paper",
                                 text=paste0(
-                                    "<b>Normal Q-Q</b>  ",
+                                    if (!is.null(pp6n)) paste0("<b>", blab_s6, " Prob. Plot</b>  ") else "<b>Normal Q-Q</b>  ",
                                     "<span style='font-size:9px;color:", s6_norm_col, "'>",
                                     s6_norm_lbl, s6_norm_res, "</span>"
                                 ),
@@ -5925,14 +7325,14 @@ processcapability <- function(
                                 font=list(size=11, color="#2C3E50"))))
 
                         # Panel 4: Capability density
-                        sp6_cap <- plot_ly(x=xq6,y=dnorm(xq6,s6_xbar,s6_s),
+                        sp6_cap <- plot_ly(x=xq6,y=dq6,
                             type="scatter",mode="lines",showlegend=FALSE,
                             line=list(color="#2980B9",width=2),
                             fill="tozeroy",fillcolor="#D6EAF888")
                         sp6_cap <- layout(sp6_cap,
                             xaxis=list(title="Value",range=xl6),
                             yaxis=list(title="Density",titlefont=list(size=10)),
-                            shapes=sh_vl6,annotations=ttl("Capability"))
+                            shapes=sh_vl6,annotations=ttl(paste0("Capability", if (nn_s6) paste0(" (", blab_s6, ")") else "")))
 
                         # Panel 5: Box plot
                         sp6_box <- plot_ly(y=s6_dat,type="box",name=vlab_s6,
@@ -5948,9 +7348,11 @@ processcapability <- function(
                         idx_txt6 <- paste(c(
                             paste0("<b>",vlab_s6,"</b>"),
                             sprintf("n = %d  |  Mean = %.4f",s6_n,s6_xbar),
-                            sprintf("SD = %.5f",s6_s),"",
+                            sprintf("SD = %.5f",s6_s),
+                            if (nn_s6) paste0("Distribution: ", blab_s6),"",
+                            if (!nn_s6 || !is.na(cp_s6)) c(
                             paste0("Cp  = ",fsi(cp_s6)),
-                            paste0("Cpk = ",fsi(cpk_s6)),
+                            paste0("Cpk = ",fsi(cpk_s6))),
                             paste0("Pp  = ",fsi(pp_s6)),
                             paste0("Ppk = ",fsi(ppk_s6)),
                             paste0("PPM = ",fsi(ppt_s6,d=1))
@@ -5988,30 +7390,42 @@ processcapability <- function(
                                     grid(col="grey92", lty=1, lwd=0.4)
 
                                     # 2 — Histogram
-                                    hist(s6_dat, breaks=nbr6s, freq=FALSE, col="#AED6F1", border="white",
-                                         main="Histogram", xlab="Value", ylab="Density", xlim=xl6)
-                                    lines(xq6, dnorm(xq6, s6_xbar, s6_s), col=pcol(vi_six), lwd=2)
+                                    plot(hh6, freq=FALSE, col="#AED6F1", border="white",
+                                         main="Histogram", xlab="Value", ylab="Density", xlim=xl6,
+                                         ylim=c(0, max(c(hh6$density, dq6), na.rm=TRUE)*1.1))
+                                    lines(xq6, dq6, col=pcol(vi_six), lwd=2)
                                     draw_spec_v()
 
                                     # 3 — Normal Q-Q
+                                    if (!is.null(pp6n)) {
+                                        plot(qq6$x, qq6$y, pch=19, col=pcol(vi_six), cex=0.55, cex.main=0.85,
+                                             main=paste0(blab_s6, " Probability Plot\n", s6_norm_lbl, s6_norm_res),
+                                             xlab="Fitted quantile", ylab="Observed")
+                                        abline(0, 1, col="#E74C3C", lwd=2)
+                                    } else {
                                     qqnorm(s6_dat,
                                            main=paste0("Normal Q-Q\n",
                                                         s6_norm_lbl, s6_norm_res),
                                            pch=19, col=pcol(vi_six), cex=0.55,
                                            cex.main=0.85)
                                     qqline(s6_dat, col="#E74C3C", lwd=2)
+                                    }
                                     grid(col="grey92",lty=1,lwd=0.4)
 
                                     # 4 — Capability Distribution
-                                    dy6 <- dnorm(xq6, s6_xbar, s6_s)
+                                    dy6 <- dq6
                                     plot(xq6, dy6, type="l", col=pcol(vi_six), lwd=2,
-                                         main="Capability", xlab="Value", ylab="Density", xlim=xl6)
+                                         main=paste0("Capability", if (nn_s6) paste0(" (", blab_s6, ")") else ""),
+                                         xlab="Value", ylab="Density", xlim=xl6)
                                     polygon(c(xq6,rev(xq6)), c(dy6,rep(0,length(xq6))),
                                             col=paste0(substr(pcol(vi_six),1,7),"33"), border=NA)
                                     lines(xq6, dy6, col=pcol(vi_six), lwd=2)
                                     draw_spec_v()
                                     if (!is.null(cpk_s6) && !is.na(cpk_s6))
                                         legend("topright", legend=sprintf("Cpk = %.3f",cpk_s6),
+                                               bty="o", bg="#FFFFF0", cex=0.8, box.lwd=0.5)
+                                    else if (nn_s6 && !is.na(ppk_s6))
+                                        legend("topright", legend=sprintf("Ppk = %.3f",ppk_s6),
                                                bty="o", bg="#FFFFF0", cex=0.8, box.lwd=0.5)
 
                                     # 5 — Box Plot
@@ -6028,9 +7442,11 @@ processcapability <- function(
                                         sprintf("n   = %d",    s6_n),
                                         sprintf("Mean= %.4f",  s6_xbar),
                                         sprintf("s   = %.4f",  s6_s),
+                                        if (nn_s6) paste0("Dist: ", blab_s6),
                                         "",
+                                        if (!nn_s6 || !is.na(cp_s6)) c(
                                         paste0("Cp  = ", safe_idx("", cp_s6)),
-                                        paste0("Cpk = ", safe_idx("", cpk_s6)),
+                                        paste0("Cpk = ", safe_idx("", cpk_s6))),
                                         paste0("Pp  = ", safe_idx("", pp_s6)),
                                         paste0("Ppk = ", safe_idx("", ppk_s6)),
                                         "",
@@ -6044,7 +7460,7 @@ processcapability <- function(
                                             width=grid::unit(0.07,"npc"), height=grid::unit(0.05,"npc"),
                                             just=c("right","top")),
                                         error=function(e) invisible(NULL))
-                                    mtext(paste0("Capability Sixpack — ", vlab_s6),
+                                    mtext(paste0("Capability Sixpack", if (nn_s6) paste0(" (", blab_s6, ")") else "", " — ", vlab_s6),
                                           outer=TRUE, cex=1.1, font=2, col="#2C3E50")
                                 }, error=function(e) NULL)
                                 dev.off()
@@ -6111,8 +7527,8 @@ processcapability <- function(
                             '<div style="position:relative;display:inline-block;vertical-align:middle"><button onclick="toggleThemePanel(event,\'%s\')" title="Color theme" style="background:rgba(255,255,255,0.92);border:1px solid #ccc;border-radius:4px;width:26px;height:26px;cursor:pointer;font-size:14px;line-height:1;padding:0;margin-left:8px;vertical-align:middle">&#9881;</button>%s</div>%s',
                             six_panel_id, six_theme_panel, six_spec_btn)
                         plt_divs <- c(plt_divs, sprintf(
-                            '<div style="margin:28px 0 8px 0"><div style="display:flex;align-items:center;margin-bottom:10px"><h3 style="color:#2C3E50;margin:0;font-size:15px;border-left:4px solid #3498DB;padding-left:10px;flex:1">Capability Sixpack — %s</h3>%s%s</div><div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">%s</div></div>',
-                            vlab_s6, six_gear, six_dl_btn, six_grid_html))
+                            '<div style="margin:28px 0 8px 0"><div style="display:flex;align-items:center;margin-bottom:10px"><h3 style="color:#2C3E50;margin:0;font-size:15px;border-left:4px solid #3498DB;padding-left:10px;flex:1">Capability Sixpack %s</h3>%s%s</div><div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">%s</div></div>',
+                            paste0(if (nn_s6) paste0("(", blab_s6, ") ") else "", "— ", vlab_s6), six_gear, six_dl_btn, six_grid_html))
                       }, error=function(e_s6)
                           warns$warn(paste("Sixpack error (",vi_six,"):",e_s6$message)))
                     }
@@ -6130,18 +7546,18 @@ processcapability <- function(
                         col_cp  <- cap_col(ri$cp);  col_cpk <- cap_col(ri$cpk)
                         col_pp  <- cap_col(ri$pp);  col_ppk <- cap_col(ri$ppk)
                         sprintf(
-                            '<tr><td><b>%s</b></td><td>%d</td>
+                            '<tr><td><b>%s</b></td><td>%s</td><td>%d</td>
 <td>%.4f</td><td>%.5f</td>
 <td style="color:%s;font-weight:bold">%s</td>
 <td style="color:%s;font-weight:bold">%s</td>
 <td style="color:%s;font-weight:bold">%s</td>
 <td style="color:%s;font-weight:bold">%s</td>
-<td>%.1f</td></tr>',
-                            ri$varlab, ri$n, ri$xbar, ri$s,
+<td>%s</td></tr>',
+                            ri$varlab, pc_basis_label(ri), ri$n, ri$xbar, ri$s,
                             col_cp, fv(ri$cp), col_cpk, fv(ri$cpk),
                             col_pp, fv(ri$pp), col_ppk, fv(ri$ppk),
                             if (!is.null(ri$ppm_total)&&!is.na(ri$ppm_total))
-                                ri$ppm_total else 0)
+                                sprintf("%.1f", ri$ppm_total) else "&mdash;")
                     }), collapse="\n")
 
                     # Logo (base64 for header image)
@@ -6182,7 +7598,7 @@ processcapability <- function(
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Process Capability Report</title>
-<script src="https://cdn.plot.ly/plotly-2.35.0.min.js" charset="utf-8"></script>
+%%PLOTLY_JS_EMBED%%
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <style>
 *{box-sizing:border-box}
@@ -6227,15 +7643,16 @@ tbody td:first-child{text-align:left}
   <div class="card">
   <table>
     <thead><tr>
-      <th style="text-align:left">Variable</th><th>n</th><th>Mean</th><th>StdDev</th>
-      <th>Cp</th><th>Cpk</th><th>Pp</th><th>Ppk</th><th>PPM Total</th>
+      <th style="text-align:left">Variable</th><th>Distribution</th><th>n</th><th>Mean</th><th>StdDev</th>
+      <th>Cp</th><th>Cpk</th><th>Pp</th><th>Ppk</th><th>Expected PPM Total</th>
     </tr></thead>
     <tbody>{{TBLROWS}}</tbody>
   </table>
+  {{DISTNOTE}}
   </div>
 
   <h2>Interactive Charts</h2>
-  <p class="tip">All charts are interactive &mdash; zoom with scroll/drag, pan, hover for values, click legend items to toggle series. Download any chart as SVG via the camera icon in the toolbar.</p>
+  <p class="tip">All charts are interactive &mdash; zoom with scroll/drag, pan, hover for values, click legend items to toggle series. Download any chart as PNG via the camera icon in the toolbar. Click any chart title, axis title or legend entry to edit its text before downloading; the gear button changes the colour theme and LSL/USL shows or hides the specification limits.</p>
   {{CHARTS}}
 
   <div class="footer">Process Capability Analysis &mdash; Generated {{GENTS}}</div>
@@ -6319,6 +7736,10 @@ function toggleCtrlLimits(divId, btnId) {
         });
     }
     Plotly.relayout(divId, upd);
+    // traces tagged "[ctrl_limit]" (per-subgroup Xbar/R/S limit lines)
+    var tIdx = [];
+    (gd.data || []).forEach(function(t, i){ if (t.name && t.name.indexOf("[ctrl_limit]") >= 0) tIdx.push(i); });
+    if (tIdx.length) Plotly.restyle(divId, {visible: nextOn ? true : false}, tIdx);
     var btn = document.getElementById(btnId);
     if (btn) {
         btn.style.background = nextOn ? "#3498DB" : "rgba(255,255,255,0.92)";
@@ -6563,10 +7984,25 @@ function applyThemeGroup(ids, themeName) {
                         "{{PREPBY}}"  = .nz(preparedby),
                         "{{REVBY}}"   = .nz(reviewedby),
                         "{{TBLROWS}}" = .nz(tbl_rows),
+                        "{{DISTNOTE}}" = {
+                            flag <- Filter(function(ri) !is.null(ri$dist_check), results)
+                            if (!length(flag)) "" else paste0(
+                                '<div style="margin-top:10px;padding:10px 12px;background:#FEF5E7;border-left:4px solid #E67E22;border-radius:4px;font-size:12px">',
+                                '<b>Distribution check:</b> ',
+                                paste(vapply(flag, function(ri) sprintf('%s &mdash; %s', ri$varlab, gsub("<", "&lt;", ri$dist_check[2])), ""), collapse = '<br>'),
+                                '<br>To compare all distributions and get a recommendation, use <b>Analyze &gt; Quality Control &gt; Distribution Identification</b> ',
+                                '(STATS DISTRIBUTION IDENTIFICATION), then choose the distribution under <i>Distribution...</i> in this procedure.</div>')
+                        },
                         "{{CHARTS}}"  = .nz(charts_html)
                     )
                     html_body <- html_tpl
                     for (.k in names(.repl)) html_body <- gsub(.k, .repl[[.k]], html_body, fixed=TRUE)
+                    # Plotly.js: embedded from the installed R 'plotly' package so the
+                    # report works offline / behind firewalls (CDN-only reports show
+                    # empty charts with "Plotly is not defined"); CDN only as fallback.
+                    # Spliced in (not gsub) because the library is ~3.5 MB of code.
+                    .pj <- strsplit(html_body, "%%PLOTLY_JS_EMBED%%", fixed=TRUE)[[1]]
+                    if (length(.pj) == 2) html_body <- paste0(.pj[1], .pc_plotly_js(), .pj[2])
 
 
                     # Resolve a save directory: try the active dataset's file location,
@@ -6590,7 +8026,11 @@ function applyThemeGroup(ids, themeName) {
                     .stamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
                     html_path <- file.path(.save_dir,
                                            paste0("process_capability_report_", .stamp, ".html"))
-                    writeLines(html_body, con=html_path, useBytes=FALSE)
+                    # write exact UTF-8 bytes (the page declares UTF-8; writeLines used the
+                    # native encoding, which garbles symbols such as σ, ≥ and — on Windows)
+                    .con <- file(html_path, open="wb")
+                    writeBin(charToRaw(enc2utf8(paste0(html_body, "\n"))), .con)
+                    close(.con)
 
                     # Try to open the report automatically in the default browser.
                     # browseURL() can fail *silently* (it warns rather than errors, and
@@ -6645,6 +8085,36 @@ function applyThemeGroup(ids, themeName) {
             })
 
         } # end create_charts
+
+        # Distribution Advisor tables when the HTML report did not produce them
+        # (CHARTS=NO, or the HTML step failed): same computation, no charts.
+        if (run_datadist && length(results) > 0) {
+            todo_a <- Filter(function(i) !isTRUE(.pc_adv_done[[as.character(i)]]) &&
+                                 length(results[[i]]$data) >= 3, seq_along(results))
+            ok_pl <- length(todo_a) == 0 || tryCatch({
+                .spss_ensure_packages(c("plotly", "jsonlite"))
+                suppressWarnings(suppressMessages(library(plotly)))
+                TRUE
+            }, error=function(e) FALSE)
+            if (!ok_pl) {
+                warns$warn("Distribution Advisor tables need the R package 'plotly' - install it with install.packages('plotly').")
+                todo_a <- integer(0)
+            }
+            for (vi_a in todo_a) {
+                tryCatch({
+                    ri_a <- results[[vi_a]]
+                    da_env_a <- new.env(parent=emptyenv())
+                    da_x <- if (isTRUE(ri_a$did_transform)) ri_a$orig_data else ri_a$data
+                    da_l <- if (isTRUE(ri_a$did_transform)) ri_a$orig_lsl  else lsl
+                    da_u <- if (isTRUE(ri_a$did_transform)) ri_a$orig_usl  else usl
+                    suppressMessages(suppressWarnings(da_html_section(da_x, ri_a$varlab, da_l, da_u,
+                        alpha = dist_alpha_val, include_3p = dist_3p,
+                        plt_div_fn = function(...) "", out_env = da_env_a,
+                        sigma_mult = sigma_mult, sigma_half = sigma_half, unbias = use_unbias)))
+                    pc_display_advisor(da_env_a, ri_a$varlab, length(da_x[is.finite(da_x)]))
+                }, error=function(e) invisible(NULL))
+            }
+        }
 
         # ── Close procedure & audit ───────────────────────────────────────────
         spsspkg.EndProcedure()
@@ -6720,7 +8190,9 @@ function applyThemeGroup(ids, themeName) {
     }, error = function(e) {
         tryCatch(spsspkg.EndProcedure(), error = function(x) NULL)
         if (do_exportlogs) log_audit_event("ANALYSIS_ERROR", sprintf("error=%s", conditionMessage(e)))
-        warns$warn(gtxtf("Analysis failed: %s", conditionMessage(e)), dostop = FALSE)
+        # a FATAL warning already displayed its table and stopped: do not repeat it
+        if (!isTRUE(warns$stopped))
+            warns$warn(gtxtf("Analysis failed: %s", conditionMessage(e)), dostop = FALSE)
     })
 
     warns$display(inproc = FALSE)
@@ -6735,8 +8207,8 @@ Run <- function(args) {
     # Force C numeric locale so plotly/JSON always uses "." not "," as decimal
     # (critical for European/Latin-American locales that use comma as decimal)
     old_lc_num <- tryCatch(Sys.getlocale("LC_NUMERIC"), error=function(e) "C")
-    Sys.setlocale("LC_NUMERIC", "C")
-    on.exit(tryCatch(Sys.setlocale("LC_NUMERIC", old_lc_num), error=function(e) NULL), add=TRUE)
+    suppressWarnings(Sys.setlocale("LC_NUMERIC", "C"))
+    on.exit(tryCatch(suppressWarnings(Sys.setlocale("LC_NUMERIC", old_lc_num)), error=function(e) NULL), add=TRUE)
 
     cmdname <- args[[1]]
     args    <- args[[2]]
@@ -6751,6 +8223,7 @@ Run <- function(args) {
         spsspkg.Template("SIGMA",         subc="CRITERIA", ktype="float",   var="sigma"),
         spsspkg.Template("CONFIDENCE",    subc="CRITERIA", ktype="float",   var="confidence"),
         spsspkg.Template("SIGMAMETHOD",   subc="CRITERIA", ktype="str",     var="sigma_method"),
+        spsspkg.Template("UNBIAS",        subc="CRITERIA", ktype="str",     var="unbias"),
         spsspkg.Template("NORMALITY",     subc="STATISTICS", ktype="str",     var="normality"),
         spsspkg.Template("PPM",           subc="STATISTICS", ktype="str",     var="ppm"),
         spsspkg.Template("CPM",           subc="STATISTICS", ktype="str",     var="cpm"),
@@ -6792,7 +8265,10 @@ Run <- function(args) {
         spsspkg.Template("DATADIST",    subc="DATADIST",  ktype="str",     var="datadist"),
         spsspkg.Template("DISTALPHA",   subc="DATADIST",  ktype="float",   var="dist_alpha"),
         spsspkg.Template("DIST3P",      subc="DATADIST",  ktype="str",     var="dist_include3p"),
-        spsspkg.Template("DISTTRANSFORM", subc="DATADIST", ktype="str",    var="dist_transform")
+        spsspkg.Template("DISTTRANSFORM", subc="DATADIST", ktype="str",    var="dist_transform"),
+        spsspkg.Template("DISTRIBUTION", subc="DATADIST", ktype="str",     var="distribution"),
+        spsspkg.Template("LAMBDA",       subc="DATADIST", ktype="float",   var="lambda"),
+        spsspkg.Template("DATAORG",      subc="",         ktype="str",     var="dataorg")
     ))
 
     if ("HELP" %in% attr(args, "names")) {
