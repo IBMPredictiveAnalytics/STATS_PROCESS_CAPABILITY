@@ -12,9 +12,9 @@ Description: Comprehensive process capability analysis including Cp, C
  or testing and displays data preview. All charts automatically appear
   in SPSS Viewer.
 Author: Aruna Saraswathy
-Version: 1.2.2
+Version: 1.2.3
 Product-Version: 24
-Date: 2026-10-19
+Date: 2026-11-30
 Plugins: R
 R-Packages:  qcc,nortest, png, jpeg, e1071
 Translation-Catalogues: STATS_PROCESS_CAPABILITY

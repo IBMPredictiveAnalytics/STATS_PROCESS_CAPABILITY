@@ -19,6 +19,10 @@
 #   Enhanced capability histogram (all indices displayed, standard SPC-style)
 #   Spec limits displayed on I-MR and all control charts
 # ══════════════════════════════════════════════════════════════════════════════
+# 30-nov-2026 1.2.3  DISTRIBUTION=BOXCOX shows the within/overall SD and the specification
+#   limits on the Box-Cox scale that Cp/Cpk/Pp/Ppk use (Indices caption, HTML Process Data,
+#   Descriptive caption); SD confidence intervals labelled as original units. Display only:
+#   no computed value changes (see STATS_PROCESS_CAPABILITY_1.2.3_CHANGES.md).
 # 19-oct-2026 1.2.2  pre-production audit (see STATS_PROCESS_CAPABILITY_1.2.2_CHANGES.md):
 #   DISTTRANSFORM limits no longer carry over to later variables; no transform through a
 #   bounded fit with a spec limit outside its range; Cpm skipped on the z scale; one-sided
@@ -2943,7 +2947,12 @@ processcapability <- function(
                 title   = gtxtf("Descriptive Statistics — %s%s", varlab, transform_label),
                 caption = paste0(gtxtf("Sigma method: %s", sm_display),
                                  if (use_unbias) "  |  unbiasing constants used (UNBIAS=NO to turn off)" else "",
-                                 transform_note))
+                                 transform_note,
+                                 if (identical(chosen_dist, "BOXCOX"))
+                                     "\nValues above are in original units. With DISTRIBUTION=BOXCOX, Cp/Cpk/Pp/Ppk use the SDs of the Box-Cox-transformed data, shown under the Capability Indices table."
+                                 else if (!chosen_dist %in% c("AUTO", "NORMAL"))
+                                     paste0("\nWith DISTRIBUTION=", chosen_dist, ", Pp/Ppk use the fitted distribution's percentiles; the within SD is not used for capability.")
+                                 else ""))
 
             # ── Normality tests ───────────────────────────────────────────
             ad_stat <- NA_real_; ad_p <- NA_real_
@@ -3231,7 +3240,13 @@ processcapability <- function(
                     spsspivottable.Display(tbl_nn,
                         title   = gtxtf("Process Capability Indices (%s) — %s", basis_lab, varlab),
                         caption = paste0(
-                            if (is_bc) "Box-Cox: normal-theory indices on the transformed scale (specification limits transformed the same way); Cp/Cpk use the selected within-sigma method, Pp/Ppk the overall SD."
+                            if (is_bc) paste0("Box-Cox: normal-theory indices on the transformed scale (specification limits transformed the same way); Cp/Cpk use the selected within-sigma method, Pp/Ppk the overall SD.",
+                                              tryCatch({ b <- nn_info$bc
+                                                  f6 <- function(v) if (!is.null(v) && length(v) == 1 && is.finite(v)) formatC(v, 7, format = "g") else "—"
+                                                  sprintf("\nBox-Cox scale (λ = %.4f%s):  LSL = %s  |  USL = %s  |  Mean = %s  |  Within SD = %s (Cp/Cpk)  |  Overall SD = %s (Pp/Ppk)",
+                                                          b$lam, if (b$sh > 0) paste0(", shift = ", format(signif(b$sh, 4))) else "",
+                                                          f6(b$tl), f6(b$tu), f6(b$m), f6(b$sw), f6(b$so))
+                                              }, error = function(e) ""))
                             else paste0("Distribution: ", basis_lab, ". ISO 22514-4 percentile method: ",
                                         { pu <- formatC(100 * pnorm(sigma_mult / 2), format = "fg", digits = 6); pl <- formatC(100 * pnorm(-sigma_mult / 2), format = "fg", digits = 4)
                                           sprintf("Pp = (USL−LSL)/(X%s−X%s), Ppk = min((USL−X50)/(X%s−X50), (X50−LSL)/(X50−X%s)) (%g-sigma). ", pu, pl, pu, pl, sigma_mult) },
@@ -3660,10 +3675,10 @@ processcapability <- function(
             if (do_cistd) {
                 chi_lo <- qchisq((1-conf)/2,     df=n-1)
                 chi_hi <- qchisq(1-(1-conf)/2,   df=n-1)
-                add_ci(sprintf("Std Deviation — Overall (%.0f%% CI)", conf*100),
+                add_ci(sprintf("Std Deviation — Overall (%.0f%% CI)%s", conf*100, if (nnb) ", original units" else ""),
                        sqrt((n-1)*s_total^2/chi_hi), sqrt((n-1)*s_total^2/chi_lo))
                 if (!is.null(cis$sigma_w))
-                    add_ci(sprintf("Std Deviation — Within (%.0f%% CI, exact)", conf*100), cis$sigma_w[1], cis$sigma_w[2])
+                    add_ci(sprintf("Std Deviation — Within (%.0f%% CI, exact)%s", conf*100, if (nnb) ", original units" else ""), cis$sigma_w[1], cis$sigma_w[2])
             }
             if (do_cicpk && !nnb) {
                 # [[ ]] not $: cis$cp would partially match cis$cpk with one-sided specs
@@ -5124,8 +5139,14 @@ processcapability <- function(
                                         fmtf4(xb_c), as.character(n_c),
                                         formatC(so_c,5,format="f"),
                                         formatC(sw_c,5,format="f"))
+                            b_c <- if (nn_c && identical(ri_c$nn_info$dist, "BOXCOX")) ri_c$nn_info$bc else NULL
+                            if (!is.null(b_c)) {   # 1.2.3: the Box-Cox-scale SDs that Cp/Cpk/Pp/Ppk use
+                                pd_lbl <- c(pd_lbl, "SD Overall (Box-Cox)", "SD Within (Box-Cox)")
+                                pd_val <- c(pd_val, formatC(b_c$so,5,format="g"), formatC(b_c$sw,5,format="g"))
+                            }
+                            pd_dy <- if (length(pd_lbl) > 7) 0.034 else 0.044
                             for (pi in seq_along(pd_lbl)) {
-                                yp <- 0.89 - (pi-1)*0.044
+                                yp <- 0.89 - (pi-1)*pd_dy
                                 text(0.04, yp, pd_lbl[pi], cex=0.68, adj=c(0,0.5), col="#2C3E50")
                                 text(0.96, yp, pd_val[pi],  cex=0.68, adj=c(1,0.5), col="#555555")
                             }
@@ -6906,6 +6927,14 @@ processcapability <- function(
                                 pd_row("n", as.character(n_h)),
                                 pd_row("SD (Overall)", formatC(so_h,5,format="f")),
                                 pd_row("SD (Within)", formatC(sw_h,5,format="f")),
+                                tryCatch({ b_h <- if (nn_h && identical(ri_h$nn_info$dist, "BOXCOX")) ri_h$nn_info$bc else NULL
+                                    if (is.null(b_h)) "" else paste0(
+                                        pd_row(sprintf("Box-Cox λ"), formatC(b_h$lam,4,format="f")),
+                                        if (!is.null(b_h$tl)) pd_row("LSL (Box-Cox)", formatC(b_h$tl,7,format="g")) else "",
+                                        if (!is.null(b_h$tu)) pd_row("USL (Box-Cox)", formatC(b_h$tu,7,format="g")) else "",
+                                        pd_row("SD Overall (Box-Cox)", formatC(b_h$so,7,format="g")),
+                                        pd_row("SD Within (Box-Cox)", formatC(b_h$sw,7,format="g")))
+                                }, error = function(e) ""),
                                 pd_row("Sigma", sprintf("%gσ", sigma_mult)),
                                 '</table></div>',
                                 '<div style="background:#EBF5FB;border:1px solid #AED6F1;border-radius:4px;padding:8px;margin-bottom:6px">',
